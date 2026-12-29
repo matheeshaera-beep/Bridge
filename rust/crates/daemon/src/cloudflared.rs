@@ -25,10 +25,18 @@ fn unprivileged(binary: &Path) -> io::Result<Command> {
     // Only root may enter the module's directory, so the program is started from this descriptor.
     let program = File::open(binary)?;
     let mut command = Command::new(format!("/proc/self/fd/{}", program.as_raw_fd()));
-    command.env_clear().env("HOME", "/").current_dir("/");
+    command
+        .env_clear()
+        .env("HOME", "/")
+        .env("GOMAXPROCS", "1")
+        .env("GOMEMLIMIT", "48MiB")
+        .env("GOGC", "50")
+        .current_dir("/");
     unsafe {
         command.pre_exec(move || {
             let _program = &program;
+            // Best-effort low priority so idle tunnel heartbeats stay on LITTLE cores.
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             if libc::setgroups(1, &INET_GROUP) != 0
                 || libc::setgid(NOBODY) != 0
                 || libc::setuid(NOBODY) != 0

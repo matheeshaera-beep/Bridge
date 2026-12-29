@@ -44,7 +44,10 @@ type TokenSlot = Arc<RwLock<Option<String>>>;
 type LastCall = Arc<AtomicU64>;
 
 pub struct McpListener {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
+    handle: tokio::runtime::Handle,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    closed: Option<std::sync::mpsc::Receiver<()>>,
     token: TokenSlot,
     remote: RemoteSlot,
     last_local_call: LastCall,
@@ -62,36 +65,77 @@ impl McpListener {
         Self::serve(listener, token, facade)
     }
 
+    /// Binds the IPv4 loopback endpoint and serves it on an existing Tokio reactor handle,
+    /// avoiding extra idle worker threads and cross-runtime context switches.
+    pub fn start_on<H: McpHost + 'static>(
+        port: u16,
+        token: Option<String>,
+        facade: McpFacade<H>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<Self, DomainError> {
+        let listener = StdTcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .map_err(|_| listener_failed())?;
+        Self::serve_on(listener, token, facade, handle)
+    }
+
     pub fn serve<H: McpHost + 'static>(
         listener: StdTcpListener,
         token: Option<String>,
         facade: McpFacade<H>,
     ) -> Result<Self, DomainError> {
-        listener
-            .set_nonblocking(true)
-            .map_err(|_| listener_failed())?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_secs(5))
             .thread_name("droidbridge-mcp")
             .enable_all()
             .build()
             .map_err(|_| listener_failed())?;
+        let handle = runtime.handle().clone();
+        Self::serve_with(listener, token, facade, Some(runtime), handle)
+    }
+
+    pub fn serve_on<H: McpHost + 'static>(
+        listener: StdTcpListener,
+        token: Option<String>,
+        facade: McpFacade<H>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<Self, DomainError> {
+        Self::serve_with(listener, token, facade, None, handle)
+    }
+
+    fn serve_with<H: McpHost + 'static>(
+        listener: StdTcpListener,
+        token: Option<String>,
+        facade: McpFacade<H>,
+        runtime: Option<tokio::runtime::Runtime>,
+        handle: tokio::runtime::Handle,
+    ) -> Result<Self, DomainError> {
+        listener
+            .set_nonblocking(true)
+            .map_err(|_| listener_failed())?;
         let listener = {
-            let _entered = runtime.enter();
+            let _entered = handle.enter();
             tokio::net::TcpListener::from_std(listener).map_err(|_| listener_failed())?
         };
         let token = Arc::new(RwLock::new(token));
         let remote = RemoteSlot::default();
         let last_local_call = LastCall::default();
-        runtime.spawn(accept_loop(
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (closed_tx, closed_rx) = std::sync::mpsc::sync_channel(1);
+        handle.spawn(accept_loop(
             listener,
             Arc::new(facade),
             Arc::clone(&token),
             Arc::clone(&remote),
             Arc::clone(&last_local_call),
+            shutdown_rx,
+            closed_tx,
         ));
         Ok(Self {
             runtime,
+            handle,
+            shutdown,
+            closed: Some(closed_rx),
             token,
             remote,
             last_local_call,
@@ -142,8 +186,31 @@ impl McpListener {
     }
 
     /// Closes the listening socket and every open exchange; admitted Runtime work is unaffected.
-    pub fn stop(self) {
-        self.runtime.shutdown_timeout(Duration::from_secs(2));
+    pub fn stop(mut self) {
+        let _ = self.shutdown.send(true);
+        let closed = self.closed.take();
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        } else if let Some(closed) = closed {
+            let same_current_thread = tokio::runtime::Handle::try_current().ok().is_some_and(
+                |current| {
+                    current.id() == self.handle.id()
+                        && current.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread
+                },
+            );
+            if !same_current_thread {
+                let _ = closed.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+impl Drop for McpListener {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        }
     }
 }
 
@@ -153,14 +220,29 @@ async fn accept_loop<H: McpHost + 'static>(
     token: TokenSlot,
     remote: RemoteSlot,
     last_local_call: LastCall,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    _closed: std::sync::mpsc::SyncSender<()>,
 ) {
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         // A full set of connections leaves new ones waiting in the kernel backlog.
-        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
-            return;
+        let permit = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            permit = Arc::clone(&connections).acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
         };
-        match listener.accept().await {
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            accepted = listener.accept() => accepted,
+        };
+        match accepted {
             Ok((stream, _)) => {
                 // Disable Nagle's algorithm to eliminate up to 40 ms Linux delayed-ACK latency stalls.
                 let _ = stream.set_nodelay(true);
@@ -168,6 +250,7 @@ async fn accept_loop<H: McpHost + 'static>(
                 let token = Arc::clone(&token);
                 let remote = Arc::clone(&remote);
                 let last_local_call = Arc::clone(&last_local_call);
+                let mut conn_shutdown = shutdown.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     let service = service_fn(move |request| {
@@ -181,16 +264,27 @@ async fn accept_loop<H: McpHost + 'static>(
                     });
                     // A client disconnect aborts only its own exchange (S-MCP-001); an admitted
                     // Task stays Runtime-owned, so nothing is left to settle here.
-                    let _ = http1::Builder::new()
+                    let connection = http1::Builder::new()
                         .timer(TokioTimer::new())
                         .header_read_timeout(HEADER_READ_TIMEOUT)
-                        .serve_connection(TokioIo::new(stream), service)
-                        .await;
+                        .serve_connection(TokioIo::new(stream), service);
+                    tokio::select! {
+                        biased;
+                        _ = conn_shutdown.changed() => {}
+                        _ = connection => {}
+                    }
                 });
             }
-            Err(_) => tokio::time::sleep(ACCEPT_RETRY_DELAY).await,
+            Err(_) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    () = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                }
+            }
         }
     }
+    drop(listener);
 }
 
 async fn respond<H: McpHost>(
@@ -765,5 +859,42 @@ mod tests {
         silent.read_to_end(&mut rest).unwrap();
 
         served.stop();
+    }
+
+    #[test]
+    fn serve_on_shares_reactor_and_stops_cleanly() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = StdTcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let facade = McpFacade::new(CannedHost, "0.1.0".to_owned()).unwrap();
+        let served = McpListener::serve_on(
+            listener,
+            Some(TOKEN.to_owned()),
+            facade,
+            runtime.handle().clone(),
+        )
+        .unwrap();
+
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "task_control", "arguments": {"action": "list", "input": {}}, "_meta": meta(),
+        }});
+        let answer = exchange(port, "/mcp", TOKEN, "tools/call", &call);
+        assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
+
+        // Hold an idle connection open and verify stop() closes both it and the listening socket.
+        let mut idle = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        served.stop();
+        let mut rest = Vec::new();
+        match idle.read_to_end(&mut rest) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("expected server to close idle connection, got {other:?}"),
+        }
+        assert!(StdTcpListener::bind(("127.0.0.1", port)).is_ok());
     }
 }

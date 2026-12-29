@@ -1270,6 +1270,9 @@ pub(crate) fn default_interface() -> Result<Option<String>, DomainError> {
         socket.connect(target).ok()?;
         Some(socket.local_addr().ok()?.ip())
     });
+    if source.is_none() {
+        return Ok(None);
+    }
     let links = MagiskNetworkSource::dump(RTM_GETLINK)?;
     let addresses = MagiskNetworkSource::dump(RTM_GETADDR)?;
     if links.truncated || addresses.truncated {
@@ -1316,6 +1319,82 @@ fn open_route_observer() -> Result<OwnedFd, DomainError> {
     Ok(socket)
 }
 
+/// Drains all queued netlink notifications without blocking. Returns `false` if the socket closed.
+#[cfg(unix)]
+fn drain_netlink(socket: &OwnedFd, notification: &mut [u8]) -> bool {
+    loop {
+        let count = unsafe {
+            libc::recv(
+                socket.as_raw_fd(),
+                notification.as_mut_ptr().cast(),
+                notification.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if count > 0 {
+            continue;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            // Changes the queue had no room for are covered by the same read.
+            Some(libc::EINTR | libc::ENOBUFS) if count < 0 => {}
+            Some(libc::EAGAIN) if count < 0 => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Coalesces rapid netd route/rule bursts over `window` while remaining immediately interruptible
+/// by `stop_fd`. Returns `Ok(true)` if stopped, `Ok(false)` when settled, or `Err(())` on socket EOF.
+#[cfg(unix)]
+fn coalesce_netlink_burst(
+    socket: &OwnedFd,
+    stop_fd: libc::c_int,
+    notification: &mut [u8],
+    window: Duration,
+) -> Result<bool, ()> {
+    if !drain_netlink(socket, notification) {
+        return Err(());
+    }
+    let deadline = Instant::now() + window;
+    loop {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as libc::c_int;
+        if remaining_ms == 0 {
+            return Ok(false);
+        }
+        let mut descriptors = [
+            libc::pollfd {
+                fd: socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_fd,
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            },
+        ];
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, remaining_ms) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(());
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        if descriptors[1].revents != 0 {
+            return Ok(true);
+        }
+        if descriptors[0].revents != 0 && !drain_netlink(socket, notification) {
+            return Err(());
+        }
+    }
+}
+
 #[cfg(unix)]
 fn run_route_observer(socket: OwnedFd, mut stop: UnixStream, ingress: NetworkDefaultEventIngress) {
     let mut notification = [0u8; 8192];
@@ -1347,25 +1426,20 @@ fn run_route_observer(socket: OwnedFd, mut stop: UnixStream, ingress: NetworkDef
         if descriptors[0].revents == 0 {
             continue;
         }
-        // Android changes many rules at once, and one fresh read covers all that are queued.
-        loop {
-            let count = unsafe {
-                libc::recv(
-                    socket.as_raw_fd(),
-                    notification.as_mut_ptr().cast(),
-                    notification.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if count > 0 {
-                continue;
+        // Android changes many rules at once; coalesce the burst into one fresh dump.
+        match coalesce_netlink_burst(
+            &socket,
+            stop.as_raw_fd(),
+            &mut notification,
+            Duration::from_millis(50),
+        ) {
+            Ok(true) => {
+                let mut byte = [0u8; 1];
+                let _ = stop.read(&mut byte);
+                return;
             }
-            match std::io::Error::last_os_error().raw_os_error() {
-                // Changes the queue had no room for are covered by the same read.
-                Some(libc::EINTR | libc::ENOBUFS) if count < 0 => {}
-                Some(libc::EAGAIN) if count < 0 => break,
-                _ => return,
-            }
+            Ok(false) => {}
+            Err(()) => return,
         }
         if let Ok(observed) = observe_native_default() {
             let _ = ingress.observe(observed);
@@ -1373,61 +1447,160 @@ fn run_route_observer(socket: OwnedFd, mut stop: UnixStream, ingress: NetworkDef
     }
 }
 
-/// Event-driven watcher for the daemon's default network interface and DNS changes.
-/// Blocks on `NETLINK_ROUTE` `poll(..., -1)` with zero periodic wakeups at idle.
+/// On-demand `NETLINK_ROUTE` watcher for the daemon's default network interface and DNS changes.
+/// While disabled (e.g. Local MCP only or Home power toggle off), no netlink multicast socket is
+/// kept open at all, yielding zero kernel wakeups and zero idle syscalls.
 #[cfg(unix)]
-pub(crate) fn spawn_default_interface_watcher(
-    on_change: impl Fn(Option<String>) + Send + 'static,
-) {
-    let Ok(socket) = open_route_observer() else {
-        return;
-    };
-    let _ = std::thread::Builder::new()
-        .name("droidbridge-net-watch".to_owned())
-        .spawn(move || {
-            if let Ok(initial) = default_interface() {
-                on_change(initial);
-            }
-            let mut notification = [0u8; 8192];
-            let mut descriptor = libc::pollfd {
-                fd: socket.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            loop {
-                let ready = unsafe { libc::poll(&mut descriptor, 1, -1) };
-                if ready < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return;
-                }
-                if descriptor.revents == 0 {
-                    continue;
-                }
+pub(crate) struct DefaultInterfaceWatcher {
+    state: Arc<(Mutex<WatcherControl>, std::sync::Condvar)>,
+}
+
+#[cfg(unix)]
+struct WatcherControl {
+    enabled: bool,
+    wake_write: Option<OwnedFd>,
+}
+
+#[cfg(unix)]
+impl DefaultInterfaceWatcher {
+    pub(crate) fn spawn(
+        wants_dns: impl Fn() -> bool + Send + 'static,
+        on_change: impl Fn(Option<String>) + Send + 'static,
+    ) -> Self {
+        let state = Arc::new((
+            Mutex::new(WatcherControl {
+                enabled: false,
+                wake_write: None,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("droidbridge-net-watch".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*shared;
+                let mut notification = [0u8; 8192];
                 loop {
-                    let count = unsafe {
-                        libc::recv(
-                            socket.as_raw_fd(),
-                            notification.as_mut_ptr().cast(),
-                            notification.len(),
-                            libc::MSG_DONTWAIT,
-                        )
+                    let wake_read = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.wake_write = None;
+                        while !guard.enabled {
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let mut ends = [0_i32; 2];
+                        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                            return;
+                        }
+                        guard.wake_write = Some(unsafe { OwnedFd::from_raw_fd(ends[1]) });
+                        unsafe { OwnedFd::from_raw_fd(ends[0]) }
                     };
-                    if count > 0 {
+                    let Ok(socket) = open_route_observer() else {
+                        std::thread::sleep(Duration::from_secs(2));
                         continue;
+                    };
+                    let mut last_interface: Option<Option<String>> = None;
+                    if let Ok(initial) = default_interface() {
+                        last_interface = Some(initial.clone());
+                        on_change(initial);
                     }
-                    match std::io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EINTR | libc::ENOBUFS) if count < 0 => {}
-                        Some(libc::EAGAIN) if count < 0 => break,
-                        _ => return,
+                    let mut descriptors = [
+                        libc::pollfd {
+                            fd: socket.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_read.as_raw_fd(),
+                            events: libc::POLLIN | libc::POLLHUP,
+                            revents: 0,
+                        },
+                    ];
+                    loop {
+                        let ready = unsafe {
+                            libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1)
+                        };
+                        if ready < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if descriptors[1].revents != 0 {
+                            let mut drain = [0u8; 64];
+                            let _ = unsafe {
+                                libc::read(
+                                    wake_read.as_raw_fd(),
+                                    drain.as_mut_ptr().cast(),
+                                    drain.len(),
+                                )
+                            };
+                            let still_enabled = lock.lock().unwrap_or_else(|e| e.into_inner()).enabled;
+                            if !still_enabled {
+                                break;
+                            }
+                            if let Ok(interface) = default_interface()
+                                && (last_interface.as_ref() != Some(&interface) || wants_dns())
+                            {
+                                last_interface = Some(interface.clone());
+                                on_change(interface);
+                            }
+                            continue;
+                        }
+                        if descriptors[0].revents == 0 {
+                            continue;
+                        }
+                        match coalesce_netlink_burst(
+                            &socket,
+                            wake_read.as_raw_fd(),
+                            &mut notification,
+                            Duration::from_millis(150),
+                        ) {
+                            Ok(true) => {
+                                let mut drain = [0u8; 64];
+                                let _ = unsafe {
+                                    libc::read(
+                                        wake_read.as_raw_fd(),
+                                        drain.as_mut_ptr().cast(),
+                                        drain.len(),
+                                    )
+                                };
+                                let still_enabled =
+                                    lock.lock().unwrap_or_else(|e| e.into_inner()).enabled;
+                                if !still_enabled {
+                                    break;
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(()) => break,
+                        }
+                        if let Ok(interface) = default_interface()
+                            && (last_interface.as_ref() != Some(&interface) || wants_dns())
+                        {
+                            last_interface = Some(interface.clone());
+                            on_change(interface);
+                        }
                     }
+                    // Closing `socket` here drops all NETLINK_ROUTE multicast subscriptions while idle.
                 }
-                if let Ok(interface) = default_interface() {
-                    on_change(interface);
-                }
-            }
-        });
+            });
+        Self { state }
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = guard.enabled != enabled;
+        guard.enabled = enabled;
+        if let Some(wake) = guard.wake_write.as_ref() {
+            let byte = [1u8];
+            let _ = unsafe { libc::write(wake.as_raw_fd(), byte.as_ptr().cast(), byte.len()) };
+        }
+        if changed && enabled {
+            cv.notify_all();
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -184,7 +184,13 @@ impl runtime::McpHost for HostSubmitter {
     ) -> runtime::PortFuture<'a, Result<Vec<u8>, DomainError>> {
         let submitter = self.clone();
         Box::pin(async move {
-            // The Core runs on this host's own reactor, whatever reactor the caller serves on.
+            // When McpListener shares this host's reactor, execute inline with zero spawn/wakeup hop.
+            if tokio::runtime::Handle::try_current()
+                .is_ok_and(|current| current.id() == self.handle.id())
+            {
+                return submitter.submit(envelope).await;
+            }
+            // Otherwise run the Core on this host's own reactor.
             self.handle
                 .spawn(async move { submitter.submit(envelope).await })
                 .await
@@ -199,6 +205,10 @@ impl runtime::McpHost for HostSubmitter {
         query: serde_json::Value,
     ) -> runtime::PortFuture<'a, Result<runtime::McpArtifactReply, DomainError>> {
         Box::pin(async move { self.answer_artifact_query(&query) })
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        Some(self.handle.clone())
     }
 }
 
@@ -243,16 +253,29 @@ type MagiskExecutionSurface = CompositeExecutionSurface<
     MagiskAndroidSurface,
 >;
 
+pub(crate) struct MagiskActivation<'a> {
+    pub(crate) store: Arc<StateStore>,
+    pub(crate) identity: &'a ModuleIdentity,
+    pub(crate) module_root: &'a Path,
+    pub(crate) canonical_base: &'a Path,
+    pub(crate) sdk_int: u32,
+    pub(crate) owner: RuntimeOwner,
+    pub(crate) recycle: Arc<crate::recycle::Recycle>,
+    pub(crate) power_enabled: bool,
+}
+
 impl MagiskHost {
-    pub(crate) fn activate(
-        store: Arc<StateStore>,
-        identity: &ModuleIdentity,
-        module_root: &Path,
-        canonical_base: &Path,
-        sdk_int: u32,
-        owner: RuntimeOwner,
-        recycle: Arc<crate::recycle::Recycle>,
-    ) -> Result<Self, DomainError> {
+    pub(crate) fn activate(activation: MagiskActivation<'_>) -> Result<Self, DomainError> {
+        let MagiskActivation {
+            store,
+            identity,
+            module_root,
+            canonical_base,
+            sdk_int,
+            owner,
+            recycle,
+            power_enabled,
+        } = activation;
         let instance_id = new_uuid()?;
         let boot_id = read_boot_id()?;
         let live = RuntimeLive {
@@ -341,7 +364,7 @@ impl MagiskHost {
             let wake_recycle = Arc::clone(&recycle);
             notification_events.on_want_changed(move |_| wake_recycle.wake());
         }
-        let helper = framework_boot_completed()
+        let helper = (power_enabled && framework_boot_completed())
             .then(|| {
                 FrameworkHelper::start(
                     module_root,
@@ -491,7 +514,9 @@ impl MagiskHost {
         .with_network_default_event_source(Arc::new(NativeNetworkDefaultEventSource::default()))
         .with_notification_events(notification_events);
         let async_runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(3)
+            .worker_threads(2)
+            .thread_keep_alive(Duration::from_secs(5))
+            .thread_name("droidbridge-rt")
             .enable_all()
             .build()
             .map_err(|_| DomainError::new(ErrorCode::InternalError, "Runtime executor failed"))?;

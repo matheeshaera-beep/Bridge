@@ -222,6 +222,9 @@ fn run(
     command
         .arg("run")
         .env("TUNNEL_TOKEN", token)
+        .env("GOMAXPROCS", "1")
+        .env("GOMEMLIMIT", "48MiB")
+        .env("GOGC", "50")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

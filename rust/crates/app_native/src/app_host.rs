@@ -289,7 +289,8 @@ fn activate_app_host(
     .with_network_default_event_source(network_event_source)
     .with_notification_events(notification_events);
     let async_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
+        .worker_threads(2)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .enable_all()
         .build()
         .map_err(|_| DomainError::new(ErrorCode::InternalError, "Runtime executor failed"))?;

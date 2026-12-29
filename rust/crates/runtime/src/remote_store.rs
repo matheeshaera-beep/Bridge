@@ -340,6 +340,17 @@ impl RemoteAccessManager {
         self.tsnet.is_some() || self.cloudflared.is_some()
     }
 
+    /// Whether the Tailscale helper is running or configured as the active transport.
+    pub(crate) fn needs_tsnet(&self) -> bool {
+        self.tsnet.is_some()
+            || self
+                .store
+                .read()
+                .ok()
+                .flatten()
+                .is_some_and(|settings| settings.enabled && settings.transport.tsnet_mode().is_some())
+    }
+
     pub fn set_tsnet_binary(&mut self, binary: Option<PathBuf>) {
         self.tsnet_binary = binary;
     }

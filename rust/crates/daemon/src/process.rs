@@ -161,16 +161,32 @@ impl Daemon {
         self.spawn_frontend_listener();
         // One-shot outbound connect in case the frontend was already open before a live update.
         self.connect_frontend();
-        // Event-driven NETLINK_ROUTE watcher: 0 wakeups at idle, instant network/DNS sync on change.
+        // On-demand NETLINK_ROUTE watcher: only opens the netlink multicast socket while a
+        // built-in tunnel or remote access is enabled, yielding 0 idle kernel wakeups otherwise.
+        let net_watcher = {
+            let daemon_dns = Arc::downgrade(&self);
+            let daemon_change = Arc::downgrade(&self);
+            Arc::new(crate::network::DefaultInterfaceWatcher::spawn(
+                move || {
+                    daemon_dns
+                        .upgrade()
+                        .is_some_and(|daemon| daemon.connections.wants_dns_updates())
+                },
+                move |interface| {
+                    let Some(daemon) = daemon_change.upgrade() else {
+                        return;
+                    };
+                    if daemon.connections.wants_dns_updates() {
+                        daemon.connections.update_dns(read_android_dns_servers());
+                    }
+                    daemon.connections.default_network(interface);
+                },
+            ))
+        };
         {
-            let daemon = Arc::downgrade(&self);
-            crate::network::spawn_default_interface_watcher(move |interface| {
-                let Some(daemon) = daemon.upgrade() else {
-                    return;
-                };
-                daemon.connections.update_dns(read_android_dns_servers());
-                daemon.connections.default_network(interface);
-            });
+            let watcher = Arc::clone(&net_watcher);
+            self.connections
+                .on_network_watch_changed(move |enabled| watcher.set_enabled(enabled));
         }
         // Event-driven inotify watcher on module & staged update paths: 0 wakeups at idle.
         spawn_module_watcher(&self.module_root, Arc::clone(&self.recycle));
@@ -257,6 +273,7 @@ impl Daemon {
     }
 
     fn activate(&self, slot: &mut HostSlot) {
+        let power_enabled = self.connections.is_power_enabled();
         let activated = (|| {
             let observation = observe_module(&self.module_root, &self.identity)?;
             slot.observation = Some(observation.clone());
@@ -271,19 +288,20 @@ impl Daemon {
                     "the canonical store belongs to another host",
                 ));
             }
-            MagiskHost::activate(
-                Arc::clone(&self.store),
-                &self.identity,
-                &self.module_root,
-                &self.base,
-                self.sdk_int,
+            MagiskHost::activate(crate::magisk_host::MagiskActivation {
+                store: Arc::clone(&self.store),
+                identity: &self.identity,
+                module_root: &self.module_root,
+                canonical_base: &self.base,
+                sdk_int: self.sdk_int,
                 owner,
-                Arc::clone(&self.recycle),
-            )
+                recycle: Arc::clone(&self.recycle),
+                power_enabled,
+            })
         })();
         match activated {
             Ok(mut host) => {
-                if !self.connections.is_power_enabled() {
+                if !power_enabled {
                     host.suspend_for_power_off();
                 }
                 self.connections.attach(Some(host.submitter()));
@@ -741,7 +759,8 @@ fn read_android_dns_servers() -> Vec<String> {
 }
 
 /// Watches the module directory and Magisk's staged-update parent directory via `inotify` so
-/// disable/remove flags and module updates wake the daemon main loop immediately with 0 idle polls.
+/// disable/remove flags and module updates wake the daemon main loop immediately with 0 idle polls
+/// and zero wakeups from unrelated Magisk modules or runtime sockets.
 fn spawn_module_watcher(module_root: &Path, recycle: Arc<Recycle>) {
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if fd < 0 {
@@ -752,29 +771,34 @@ fn spawn_module_watcher(module_root: &Path, recycle: Arc<Recycle>) {
         | libc::IN_MOVED_FROM
         | libc::IN_MOVED_TO
         | libc::IN_CLOSE_WRITE
-        | libc::IN_ATTRIB;
-    let mut watched = 0usize;
-    let mut watch_path = |path: &Path| {
-        if let Ok(c_path) = CString::new(path.as_os_str().as_encoded_bytes()) {
-            let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), mask) };
-            if wd >= 0 {
-                watched += 1;
-            }
-        }
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    let mut add_watch = |path: &Path| -> Option<i32> {
+        let c_path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), mask) };
+        (wd >= 0).then_some(wd)
     };
-    watch_path(module_root);
-    if let Some(parent) = module_root.parent() {
-        watch_path(parent);
-    }
+    let module_wd = add_watch(module_root);
+    let parent_wd = module_root.parent().and_then(&mut add_watch);
     let update_dir = Path::new("/data/adb/modules_update");
-    watch_path(update_dir);
-    if let Some(name) = module_root.file_name() {
-        watch_path(&update_dir.join(name));
-    }
-    if watched == 0 {
+    let update_parent_wd = add_watch(update_dir);
+    let update_self_wd = module_root
+        .file_name()
+        .and_then(|name| add_watch(&update_dir.join(name)));
+    if module_wd.is_none()
+        && parent_wd.is_none()
+        && update_parent_wd.is_none()
+        && update_self_wd.is_none()
+    {
         unsafe { libc::close(fd) };
         return;
     }
+    let watches = ModuleWatches {
+        module_wd,
+        parent_wd,
+        update_parent_wd,
+        update_self_wd,
+    };
     let _ = thread::Builder::new()
         .name("droidbridge-module-watch".to_owned())
         .spawn(move || {
@@ -782,7 +806,9 @@ fn spawn_module_watcher(module_root: &Path, recycle: Arc<Recycle>) {
             loop {
                 let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
                 if n > 0 {
-                    recycle.wake();
+                    if inotify_batch_relevant(&buffer[..n as usize], &watches) {
+                        recycle.wake();
+                    }
                 } else if n < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::Interrupted {
@@ -795,6 +821,55 @@ fn spawn_module_watcher(module_root: &Path, recycle: Arc<Recycle>) {
             }
             unsafe { libc::close(fd) };
         });
+}
+
+struct ModuleWatches {
+    module_wd: Option<i32>,
+    parent_wd: Option<i32>,
+    update_parent_wd: Option<i32>,
+    update_self_wd: Option<i32>,
+}
+
+fn inotify_batch_relevant(bytes: &[u8], watches: &ModuleWatches) -> bool {
+    let header_len = std::mem::size_of::<libc::inotify_event>();
+    let mut offset = 0usize;
+    while offset + header_len <= bytes.len() {
+        let event = unsafe {
+            std::ptr::read_unaligned(bytes[offset..].as_ptr().cast::<libc::inotify_event>())
+        };
+        let name_len = event.len as usize;
+        let next = offset.saturating_add(header_len).saturating_add(name_len);
+        if next > bytes.len() {
+            return true;
+        }
+        let name_bytes = &bytes[offset + header_len..next];
+        let name_end = name_bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(name_bytes.len());
+        let name = std::str::from_utf8(&name_bytes[..name_end]).ok();
+        if inotify_event_relevant(event.wd, event.mask, name, watches) {
+            return true;
+        }
+        offset = next;
+    }
+    false
+}
+
+fn inotify_event_relevant(wd: i32, mask: u32, name: Option<&str>, watches: &ModuleWatches) -> bool {
+    if mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+        return true;
+    }
+    if watches.module_wd == Some(wd) {
+        return matches!(
+            name,
+            Some("disable" | "remove" | "update" | "module.prop") | None
+        );
+    }
+    if watches.parent_wd == Some(wd) || watches.update_parent_wd == Some(wd) {
+        return matches!(name, Some("droidbridge" | "droidbridge_debug"));
+    }
+    watches.update_self_wd == Some(wd)
 }
 
 /// Runs `/data/adb/droidbridge/on-power.sh <on|off>` asynchronously if installed and safely owned
@@ -836,4 +911,31 @@ pub(crate) const fn build_identity() -> ModuleIdentity {
 #[cfg(not(feature = "debug-module"))]
 pub(crate) const fn build_identity() -> ModuleIdentity {
     ModuleIdentity::stable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModuleWatches, inotify_event_relevant};
+
+    #[test]
+    fn inotify_filter_ignores_unrelated_files_and_modules() {
+        let watches = ModuleWatches {
+            module_wd: Some(1),
+            parent_wd: Some(2),
+            update_parent_wd: Some(3),
+            update_self_wd: Some(4),
+        };
+        assert!(inotify_event_relevant(1, libc::IN_CREATE, Some("disable"), &watches));
+        assert!(inotify_event_relevant(1, libc::IN_DELETE, Some("remove"), &watches));
+        assert!(inotify_event_relevant(1, libc::IN_CLOSE_WRITE, Some("module.prop"), &watches));
+        assert!(!inotify_event_relevant(1, libc::IN_CREATE, Some("run"), &watches));
+        assert!(!inotify_event_relevant(1, libc::IN_CLOSE_WRITE, Some("other.txt"), &watches));
+
+        assert!(inotify_event_relevant(2, libc::IN_CREATE, Some("droidbridge_debug"), &watches));
+        assert!(!inotify_event_relevant(2, libc::IN_CREATE, Some("zygisk_other"), &watches));
+        assert!(!inotify_event_relevant(3, libc::IN_CREATE, Some("unrelated_mod"), &watches));
+        assert!(inotify_event_relevant(3, libc::IN_CREATE, Some("droidbridge"), &watches));
+        assert!(inotify_event_relevant(4, libc::IN_CLOSE_WRITE, Some("module.prop"), &watches));
+        assert!(inotify_event_relevant(99, libc::IN_Q_OVERFLOW, None, &watches));
+    }
 }

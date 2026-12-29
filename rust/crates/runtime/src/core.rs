@@ -940,6 +940,7 @@ where
                 .await
             }
             crate::ExecutionCancelOutcome::CompletionWon => {
+                let mut commits = self.commits.subscribe();
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         let snapshot = self.get_task(task_id, terminal_at_ms).await?;
@@ -952,7 +953,12 @@ where
                         ) {
                             return Ok(snapshot);
                         }
-                        tokio::task::yield_now().await;
+                        if commits.changed().await.is_err() {
+                            return Err(DomainError::new(
+                                ErrorCode::IoError,
+                                "completed execution did not settle its Task",
+                            ));
+                        }
                     }
                 })
                 .await

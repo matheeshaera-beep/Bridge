@@ -229,6 +229,7 @@ struct LocalExecutionClaimState {
     publication_committed: bool,
     finished: bool,
     cleanup_verified: bool,
+    wakers: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl LocalExecutionClaimState {
@@ -294,18 +295,24 @@ impl LocalExecutionClaims {
         let Some(claim) = claim else {
             return Ok(ExecutionCancelOutcome::CompletionWon);
         };
-        let completion_won = {
+        let (completion_won, wakers) = {
             let mut state = claim.state.lock().map_err(|_| {
                 DomainError::new(
                     contract::ErrorCode::InternalError,
                     "claim state lock failed",
                 )
             })?;
-            if !state.publication_committed {
+            let wakers = if !state.publication_committed {
                 state.cancel_requested = true;
-            }
-            state.publication_committed
+                std::mem::take(&mut state.wakers)
+            } else {
+                Vec::new()
+            };
+            (state.publication_committed, wakers)
         };
+        for wake in wakers {
+            wake();
+        }
         loop {
             let notified = claim.finished.notified();
             if claim
@@ -341,8 +348,8 @@ impl LocalExecutionClaims {
     }
 
     /// Records cancellation without awaiting the claim, for a caller that cannot
-    /// yield: the process runner already polls the same claim, so this only has to
-    /// make the request visible. `false` means there was nothing left to cancel,
+    /// yield: the process runner already waits on the same claim, so this wakes it
+    /// and makes the request visible. `false` means there was nothing left to cancel,
     /// which is the same outcome `cancel` reports as `CompletionWon`.
     pub fn request_cancel(&self, execution_id: &UuidV4) -> bool {
         let claim = self
@@ -353,18 +360,22 @@ impl LocalExecutionClaims {
         let Some(claim) = claim else {
             return false;
         };
-        claim
+        let (requested, wakers) = claim
             .state
             .lock()
             .map(|mut state| {
                 if state.publication_committed {
-                    false
+                    (false, Vec::new())
                 } else {
                     state.cancel_requested = true;
-                    true
+                    (true, std::mem::take(&mut state.wakers))
                 }
             })
-            .unwrap_or(false)
+            .unwrap_or((false, Vec::new()));
+        for wake in wakers {
+            wake();
+        }
+        requested
     }
 
     pub fn finish(&self, claim: &LocalExecutionClaim, cleanup_verified: bool) {
@@ -401,10 +412,38 @@ impl LocalExecutionClaim {
         state.may_go_on()
     }
 
+    /// Registers a one-shot wakeup invoked immediately if the claim is already stopped, cancelled,
+    /// or finished, or as soon as cancellation or user stop is requested.
+    pub fn on_stop(&self, wake: impl FnOnce() + Send + 'static) {
+        let fire_now = {
+            let Ok(mut state) = self.inner.state.lock() else {
+                return;
+            };
+            if state.cancel_requested || state.stopped_by_user || state.finished {
+                Some(wake)
+            } else {
+                state.wakers.push(Box::new(wake));
+                None
+            }
+        };
+        if let Some(wake) = fire_now {
+            wake();
+        }
+    }
+
     /// Ends the execution at its next checkpoint, as the user's Stop rather than a cancellation.
     pub(crate) fn stop_by_user(&self) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.stopped_by_user = true;
+        let wakers = self
+            .inner
+            .state
+            .lock()
+            .map(|mut state| {
+                state.stopped_by_user = true;
+                std::mem::take(&mut state.wakers)
+            })
+            .unwrap_or_default();
+        for wake in wakers {
+            wake();
         }
     }
 
@@ -425,9 +464,18 @@ impl LocalExecutionClaim {
     }
 
     pub fn finish(&self, cleanup_verified: bool) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            state.cleanup_verified = cleanup_verified && self.cleanup_is_verified();
-            state.finished = true;
+        let wakers = self
+            .inner
+            .state
+            .lock()
+            .map(|mut state| {
+                state.cleanup_verified = cleanup_verified && self.cleanup_is_verified();
+                state.finished = true;
+                std::mem::take(&mut state.wakers)
+            })
+            .unwrap_or_default();
+        for wake in wakers {
+            wake();
         }
         self.inner.finished.notify_waiters();
     }
@@ -499,4 +547,37 @@ pub struct MainScreenNotice {
     pub renewal: bool,
     /// How long it stands unless it is renewed.
     pub lifetime_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn on_stop_fires_immediately_on_cancel_and_when_already_cancelled() {
+        let claims = LocalExecutionClaims::default();
+        let id = UuidV4::parse("77000000-0000-4000-8000-000000000099".to_owned()).unwrap();
+        let claim = claims.claim(id.clone()).unwrap();
+        let fired = Arc::new(AtomicUsize::new(0));
+        {
+            let fired = Arc::clone(&fired);
+            claim.on_stop(move || {
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        assert!(claims.request_cancel(&id));
+        assert_eq!(fired.load(Ordering::SeqCst), 1);
+
+        // Registering after cancellation fires immediately without needing another transition.
+        {
+            let fired = Arc::clone(&fired);
+            claim.on_stop(move || {
+                fired.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        assert_eq!(fired.load(Ordering::SeqCst), 2);
+        claims.finish(&claim, true);
+    }
 }

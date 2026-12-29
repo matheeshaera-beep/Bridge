@@ -124,6 +124,11 @@ impl TsnetHandle {
             command.arg("--dns").arg(dns_servers.join(","));
         }
         command
+            .env("GOMAXPROCS", "1")
+            .env("GOMEMLIMIT", "48MiB")
+            .env("GOGC", "50")
+            .env("TS_NO_LOGS_NO_SUPPORT", "true")
+            .env("TS_DEBUG_DISABLE_PORTMAPPER", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

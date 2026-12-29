@@ -573,6 +573,12 @@ pub trait McpHost: Send + Sync {
         &'a self,
         query: Value,
     ) -> PortFuture<'a, Result<McpArtifactReply, DomainError>>;
+
+    /// Optional Tokio reactor handle owned by this host. When returned, [crate::McpListener]
+    /// serves on the same reactor instead of spawning a second Tokio runtime.
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        None
+    }
 }
 
 pub struct McpFacade<H> {

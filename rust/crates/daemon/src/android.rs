@@ -374,6 +374,15 @@ pub(crate) fn run_clipboard_child(
             .read_to_end(&mut output);
         read.map(|_| output)
     });
+    let pidfd = open_pidfd(child.id());
+    let cancel_read = claim.and_then(|claim| {
+        persistence::guard_pipe().ok().map(|(read, mut write)| {
+            claim.on_stop(move || {
+                let _ = write.write_all(&[1]);
+            });
+            read
+        })
+    });
     let deadline = Instant::now() + CLIPBOARD_CHILD_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -382,7 +391,8 @@ pub(crate) fn run_clipboard_child(
             Err(_) => break Err(child_failure()),
         }
         let cancelled = claim.is_some_and(|claim| claim.checkpoint().is_err());
-        if cancelled || Instant::now() >= deadline {
+        let now = Instant::now();
+        if cancelled || now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             break Err(DomainError::new(
@@ -394,8 +404,43 @@ pub(crate) fn run_clipboard_child(
                 "clipboard child did not complete",
             ));
         }
-        thread::sleep(Duration::from_millis(20));
+        if pidfd >= 0 {
+            let remaining = deadline.saturating_duration_since(now);
+            if let Some(cancel) = cancel_read.as_ref() {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: pidfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: cancel.as_raw_fd(),
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    },
+                ];
+                let wait_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, wait_ms) };
+            } else {
+                let wait_ms = if claim.is_some() {
+                    remaining.min(Duration::from_millis(20)).as_millis().max(1) as libc::c_int
+                } else {
+                    remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int
+                };
+                let mut pfd = libc::pollfd {
+                    fd: pidfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            }
+        } else {
+            thread::sleep(Duration::from_millis(20));
+        }
     };
+    if pidfd >= 0 {
+        unsafe { libc::close(pidfd) };
+    }
     let _ = writer.join();
     let output = reader
         .join()
@@ -411,6 +456,27 @@ pub(crate) fn run_clipboard_child(
 
 fn child_failure() -> DomainError {
     DomainError::new(ErrorCode::IoError, "clipboard child failed")
+}
+
+fn open_pidfd(pid: u32) -> libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return -1;
+        };
+        let fd = unsafe {
+            libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint)
+        } as libc::c_int;
+        if fd >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        fd
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = pid;
+        -1
+    }
 }
 
 #[derive(Clone)]
