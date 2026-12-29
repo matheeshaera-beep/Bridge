@@ -36,7 +36,7 @@ $expectedCargo = @(
 'hyper = { version = "=1.11.1", default-features = false, features = ["http1", "server"] }',
 'hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio", "server", "http1"] }',
 'http-body-util = "=0.1.5"','bytes = "=1.12.1"','etherparse = "=0.21.0"',
-'rustix = { version = "=1.1.4", features = ["fs", "process", "time"] }'
+'rustix = { version = "=1.1.4", features = ["event", "fs", "process", "time"] }'
 )
 foreach($line in $expectedCargo){ RequireText $cargo $line $line }
 Require (-not ($cargo -match '(?m)^\s*[^#\r\n]+\s*=\s*["''][^"'']*[\*^~][^"'']*["'']')) 'dynamic/non-exact Cargo version detected'
