@@ -21,7 +21,7 @@ use runtime::{
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone)]
@@ -30,6 +30,7 @@ pub(super) struct AppHostControl {
     lease: Arc<LifetimeLease>,
     recovery_proof: RecoveryProof,
     capabilities: ApkCapabilityPort,
+    last_task_activity: Arc<Mutex<Option<(usize, u64)>>>,
 }
 
 impl HostControlPort for AppHostControl {
@@ -96,6 +97,19 @@ impl HostControlPort for AppHostControl {
     }
 
     fn task_activity_changed(&self, active_tasks: usize, canonical_revision: u64) {
+        let mut last = self
+            .last_task_activity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((prev_active, prev_revision)) = *last {
+            if canonical_revision <= prev_revision {
+                return;
+            }
+            if active_tasks == prev_active {
+                *last = Some((active_tasks, canonical_revision));
+                return;
+            }
+        }
         if let Err(error) =
             crate::publish_task_activity(active_tasks, canonical_revision, self.lease.live())
         {
@@ -103,6 +117,8 @@ impl HostControlPort for AppHostControl {
                 "DroidBridge task activity projection failed: {:?}",
                 error.code
             );
+        } else {
+            *last = Some((active_tasks, canonical_revision));
         }
     }
 
@@ -207,11 +223,13 @@ fn activate_app_host(
     runtime.set_battery_source(Arc::new(move || {
         crate::automation_wake::battery(&AndroidFrameworkFilesystemDispatcher, &battery_port)
     }))?;
+    let last_task_activity = Arc::new(Mutex::new(None));
     let host_control = AppHostControl {
         store: Arc::clone(&store),
         lease: Arc::clone(&lease),
         capabilities: capabilities.clone(),
         recovery_proof: RecoveryProof::Clean,
+        last_task_activity: Arc::clone(&last_task_activity),
     };
     host_control.prepare()?;
     host_control.activate(&capabilities.current()?.fence)?;
@@ -258,6 +276,9 @@ fn activate_app_host(
         AndroidFrameworkFilesystemDispatcher,
         capabilities.clone(),
     ));
+    let notification_events = runtime::NotificationEvents::new(&own_package);
+    notification_events.on_want_changed(crate::publish_notifications_wanted);
+    crate::publish_notifications_wanted(false);
     let core = RuntimeCore::new(
         JsonPersistencePort::new(Arc::clone(&store), Arc::clone(&lease)),
         artifacts.clone(),
@@ -266,9 +287,9 @@ fn activate_app_host(
         host_control,
     )
     .with_network_default_event_source(network_event_source)
-    .with_notification_events(runtime::NotificationEvents::new(&own_package));
+    .with_notification_events(notification_events);
     let async_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+        .worker_threads(3)
         .enable_all()
         .build()
         .map_err(|_| DomainError::new(ErrorCode::InternalError, "Runtime executor failed"))?;
@@ -295,6 +316,10 @@ fn activate_app_host(
         })
         .count();
     crate::publish_task_activity(active_tasks, committed.store_revision, lease.live())?;
+    *last_task_activity
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((active_tasks, committed.store_revision));
     publish_ready_host(
         slot,
         base,
@@ -336,6 +361,9 @@ fn publish_ready_host(
     // A durable S-UPD-002 maintenance record keeps business admission closed across restarts.
     if base.join(crate::UPDATE_MAINTENANCE_RECORD).exists() {
         async_runtime.block_on(core.close_admission(|| Ok(())))?;
+    }
+    if !crate::connections::is_power_enabled() {
+        core.set_power_paused(true);
     }
     spawn_automation_scheduler(
         &async_runtime,

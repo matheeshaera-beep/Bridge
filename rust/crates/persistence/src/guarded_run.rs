@@ -221,7 +221,7 @@ mod unix {
     /// own, so this window normally closes on its own.
     const STREAM_EOF_WAIT_MS: u64 = 2_000;
     const STREAM_STOP_WAIT_MS: u64 = 500;
-    const DRAIN_POLL_MS: i32 = 25;
+    const DRAIN_POLL_MS: i32 = 250;
     const REAP_POLL_MS: u64 = 20;
     const READ_CHUNK_BYTES: usize = 16_384;
 
@@ -294,7 +294,7 @@ mod unix {
                 Err(error) => return Err(os("cannot create execution guard directory")(error)),
             }
         }
-        sync_directory(directory)
+        Ok(())
     }
 
     impl ExecutionGuard {
@@ -320,7 +320,8 @@ mod unix {
 
         /// Writes the identity frame and returns the proof the guard must inherit. The header is
         /// the whole proof until the guard records a start, which is what makes an aborted proof
-        /// distinguishable from an unsettled one.
+        /// distinguishable from an unsettled one. Guard proofs are scoped to `boot_id`, so Linux
+        /// page-cache writes suffice for same-boot crash recovery without flash `fsync` stalls.
         pub fn prepare(&self, execution_id: &UuidV4) -> Result<fs::File, DomainError> {
             if self.quarantine.is_flagged() || !guard_proof_capacity_available(&self.base) {
                 return Err(DomainError::new(
@@ -339,10 +340,9 @@ mod unix {
                 .mode(0o600)
                 .open(&proof_path)
                 .map_err(os("cannot create execution guard proof"))?;
-            if let Err(error) = proof.write_all(&header).and_then(|()| proof.sync_all()) {
+            if let Err(error) = proof.write_all(&header) {
                 drop(proof);
                 let _ = fs::remove_file(proof_path);
-                let _ = sync_directory(&directory);
                 return Err(os("guard proof header write failed")(error));
             }
             Ok(proof)
@@ -404,8 +404,7 @@ mod unix {
 
         fn remove(&self, execution_id: &UuidV4) -> Result<(), DomainError> {
             fs::remove_file(self.proof_path(execution_id))
-                .map_err(os("cannot remove execution guard proof"))?;
-            sync_directory(&self.directory())
+                .map_err(os("cannot remove execution guard proof"))
         }
 
         /// Reports a pre-start failure. A proof that is still exactly its identity frame proves no
@@ -570,15 +569,16 @@ mod unix {
         timeout_ms: u64,
         claim: &LocalExecutionClaim,
     ) -> Result<Reaped, DomainError> {
+        let pidfd = open_pidfd(pid);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut signalled: Option<Instant> = None;
         let mut timed_out = false;
-        loop {
+        let result = loop {
             if let Some(status) = child
                 .try_wait()
                 .map_err(os("cannot observe the execution guard"))?
             {
-                return Ok(Reaped {
+                break Ok(Reaped {
                     exit_code: status.code().or_else(|| status.signal().map(|s| 128 + s)),
                     timed_out,
                 });
@@ -606,12 +606,49 @@ mod unix {
                 // no longer report verified cleanup for this run.
                 signal(pid, libc::SIGKILL);
                 let _ = child.wait();
-                return Ok(Reaped {
+                break Ok(Reaped {
                     exit_code: None,
                     timed_out,
                 });
             }
-            thread::sleep(Duration::from_millis(REAP_POLL_MS));
+            let next_deadline = signalled
+                .map(|at| at + Duration::from_millis(GUARD_SETTLE_MS))
+                .unwrap_or(deadline);
+            let wait_ms = next_deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(100))
+                .as_millis()
+                .max(1) as libc::c_int;
+            if pidfd >= 0 {
+                let mut pfd = libc::pollfd {
+                    fd: pidfd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            } else {
+                thread::sleep(Duration::from_millis(REAP_POLL_MS));
+            }
+        };
+        if pidfd >= 0 {
+            unsafe { libc::close(pidfd) };
+        }
+        result
+    }
+
+    fn open_pidfd(pid: i32) -> libc::c_int {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) } as libc::c_int;
+            if fd >= 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+            fd
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = pid;
+            -1
         }
     }
 

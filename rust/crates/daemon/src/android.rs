@@ -46,6 +46,8 @@ pub(crate) struct HelperConnection {
 
 impl HelperConnection {
     pub(crate) fn new(stream: UnixStream) -> Self {
+        let _ = stream.set_read_timeout(Some(HELPER_OPERATION_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HELPER_OPERATION_TIMEOUT));
         Self {
             stream: Mutex::new(stream),
             broken: AtomicBool::new(false),
@@ -70,10 +72,6 @@ impl HelperConnection {
             .lock()
             .map_err(|_| DomainError::new(ErrorCode::InternalError, "helper stream lock failed"))?;
         let exchange = (|| {
-            stream
-                .set_read_timeout(Some(HELPER_OPERATION_TIMEOUT))
-                .and_then(|()| stream.set_write_timeout(Some(HELPER_OPERATION_TIMEOUT)))
-                .map_err(|_| DomainError::new(ErrorCode::IoError, "helper timeout setup failed"))?;
             send_json(&mut stream, request)?;
             receive_json::<Value>(&mut stream)
         })();

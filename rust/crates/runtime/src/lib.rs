@@ -50,7 +50,9 @@ pub use automation_tool::*;
 pub use cloudflared::*;
 pub use command::*;
 pub use connection_settings::{SealedApiKey, TunnelKeySeal};
-pub use connections::{AgentConnection, AgentConnections, ConnectionsConfig, STOP_CONTROLS_SET};
+pub use connections::{
+    AgentConnection, AgentConnections, ConnectionsConfig, POWER_SET_ENABLED, STOP_CONTROLS_SET,
+};
 pub use context::*;
 pub use core::*;
 pub use execution::*;

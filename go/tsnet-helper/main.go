@@ -230,19 +230,27 @@ func parseConfig(args []string) (config, error) {
 	}, nil
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
 // newProxy forwards HTTPS requests from tsnet to the local Rust McpListener while preserving the
 // public Host header required by OAuthServer.serves().
 func newProxy(target *url.URL, canonicalHost string) *httputil.ReverseProxy {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   5 * time.Second,
-			KeepAlive: 30 * time.Second,
+			KeepAlive: 60 * time.Second,
 		}).DialContext,
-		MaxIdleConns: 16,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 16,
 		// Shorter than the 10 s after which the listener closes an idle connection, so a call is
 		// never written to one it is closing. There is no response timeout: a command may run longer
 		// than any fixed one, and the caller leaving ends the request.
-		IdleConnTimeout: 5 * time.Second,
+		IdleConnTimeout: 8 * time.Second,
 	}
 	return &httputil.ReverseProxy{
 		Transport:     transport,
@@ -269,6 +277,10 @@ const minCompressBytes = 1024
 // compressResponse gzips JSON and HTML replies on the phone, before they cross the tunnel, whose
 // round trips over a relay can take seconds; `tools/list` alone shrinks from about 120 KB to 15 KB.
 func compressResponse(resp *http.Response) error {
+	if resp.Header.Get("X-DroidBridge-No-Compress") != "" {
+		resp.Header.Del("X-DroidBridge-No-Compress")
+		return nil
+	}
 	if resp.Request == nil || !acceptsGzip(resp.Request.Header.Get("Accept-Encoding")) {
 		return nil
 	}
@@ -281,11 +293,14 @@ func compressResponse(resp *http.Response) error {
 	upstream := resp.Body
 	reader, writer := io.Pipe()
 	go func() {
-		compressed := gzip.NewWriter(writer)
+		compressed := gzipWriterPool.Get().(*gzip.Writer)
+		compressed.Reset(writer)
 		_, err := io.Copy(compressed, upstream)
 		if closeErr := compressed.Close(); err == nil {
 			err = closeErr
 		}
+		compressed.Reset(io.Discard)
+		gzipWriterPool.Put(compressed)
 		_ = upstream.Close()
 		_ = writer.CloseWithError(err)
 	}()
@@ -438,17 +453,27 @@ func watchNode(ctx context.Context, lc *local.Client, dnsName string, ended chan
 	}
 }
 
-const interfaceRetry = 3 * time.Second
+const (
+	interfaceRetry    = 3 * time.Second
+	interfaceRetryMax = 60 * time.Second
+	featureRetryInit  = 5 * time.Second
+	featureRetryMax   = 300 * time.Second
+)
 
 // waitForInterfaces returns once the interfaces can be listed, or false when ctx ends first. An App
 // UID may not list them itself and falls back to the routed source address, which does not exist
 // before the phone has a network; tsnet asks once while starting and gives up, as after a boot.
 func waitForInterfaces(ctx context.Context, list func() error, retry time.Duration) bool {
+	delay := retry
+	maxDelay := max(retry, interfaceRetryMax)
 	for list() != nil {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-time.After(retry):
+		case <-time.After(delay):
+			if delay < maxDelay {
+				delay = min(delay*2, maxDelay)
+			}
 		}
 	}
 	return true
@@ -535,26 +560,6 @@ func runTsnetOnce(ctx context.Context, cfg config, emit *emitter) error {
 		}
 	}()
 
-	go func() {
-		ticker := time.NewTicker(2 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-upCtx.Done():
-				return
-			case <-ticker.C:
-				qCtx, qCancel := context.WithTimeout(upCtx, 2*time.Second)
-				st, stErr := lc.StatusWithoutPeers(qCtx)
-				qCancel()
-				if stErr == nil && st != nil && hasNodeOSChangedHealth(st.Health) {
-					osChanged.Store(true)
-					upCancel()
-					return
-				}
-			}
-		}
-	}()
-
 	status, err := srv.Up(upCtx)
 	upCancel()
 	if osChanged.Load() {
@@ -577,73 +582,52 @@ func runTsnetOnce(ctx context.Context, cfg config, emit *emitter) error {
 	origin := "https://" + dnsName
 
 	var ln net.Listener
+	featureName := "serve"
+	listenFn := func() (net.Listener, error) { return srv.ListenTLS("tcp", ":443") }
 	if cfg.mode == modeFunnel {
-		for {
-			ln, err = srv.ListenFunnel("tcp", ":443")
-			if err == nil {
-				break
-			}
-			if ctx.Err() != nil {
-				return nil
-			}
-			enableURL := ""
-			detail := err.Error()
-			qCtx, qCancel := context.WithTimeout(ctx, 5*time.Second)
-			if info, qErr := lc.QueryFeature(qCtx, "funnel"); qErr == nil && info != nil {
-				if info.URL != "" {
-					enableURL = info.URL
-				}
-				if strings.TrimSpace(info.Text) != "" {
-					detail = strings.TrimSpace(info.Text)
-				}
-			}
-			qCancel()
-			emit.send(eventPayload{
-				Event:     "funnel_unavailable",
-				Mode:      cfg.mode,
-				Origin:    origin,
-				EnableURL: enableURL,
-				Detail:    detail,
-			})
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(5 * time.Second):
-			}
+		featureName = "funnel"
+		listenFn = func() (net.Listener, error) { return srv.ListenFunnel("tcp", ":443") }
+	}
+	retryWait := featureRetryInit
+	var cachedEnableURL string
+	attempts := 0
+	for {
+		ln, err = listenFn()
+		if err == nil {
+			break
 		}
-	} else {
-		for {
-			ln, err = srv.ListenTLS("tcp", ":443")
-			if err == nil {
-				break
-			}
-			if ctx.Err() != nil {
-				return nil
-			}
-			enableURL := ""
-			detail := err.Error()
+		if ctx.Err() != nil {
+			return nil
+		}
+		enableURL := cachedEnableURL
+		detail := err.Error()
+		// Avoid hammering Tailscale's control plane with QueryFeature on every retry.
+		if attempts == 0 || attempts%6 == 0 {
 			qCtx, qCancel := context.WithTimeout(ctx, 5*time.Second)
-			if info, qErr := lc.QueryFeature(qCtx, "serve"); qErr == nil && info != nil {
+			if info, qErr := lc.QueryFeature(qCtx, featureName); qErr == nil && info != nil {
 				if info.URL != "" {
 					enableURL = info.URL
+					cachedEnableURL = info.URL
 				}
 				if strings.TrimSpace(info.Text) != "" {
 					detail = strings.TrimSpace(info.Text)
 				}
 			}
 			qCancel()
-			emit.send(eventPayload{
-				Event:     "funnel_unavailable",
-				Mode:      cfg.mode,
-				Origin:    origin,
-				EnableURL: enableURL,
-				Detail:    detail,
-			})
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(5 * time.Second):
-			}
+		}
+		attempts++
+		emit.send(eventPayload{
+			Event:     "funnel_unavailable",
+			Mode:      cfg.mode,
+			Origin:    origin,
+			EnableURL: enableURL,
+			Detail:    detail,
+		})
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(retryWait):
+			retryWait = min(retryWait*2, featureRetryMax)
 		}
 	}
 	defer func() {

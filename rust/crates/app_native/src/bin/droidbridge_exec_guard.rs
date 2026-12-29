@@ -11,7 +11,7 @@ mod unix_guard {
         fs::{self, File},
         io::{Read, Write},
         os::{
-            fd::{FromRawFd, RawFd},
+            fd::{AsRawFd, FromRawFd, RawFd},
             unix::{fs::PermissionsExt, process::CommandExt},
         },
         path::Path,
@@ -131,6 +131,7 @@ mod unix_guard {
             let _ = cleanup(group);
             return Err(());
         }
+        let child_pidfd = open_pidfd(group);
         let (cause, shell_exit_code) = loop {
             let signal = TERMINATION.load(Ordering::SeqCst);
             if signal == libc::SIGTERM || signal == libc::SIGINT {
@@ -151,8 +152,28 @@ mod unix_guard {
                         .or_else(|| status.signal().map(|value| 128 + value)),
                 );
             }
-            thread::sleep(Duration::from_millis(20));
+            if child_pidfd >= 0 {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: child_pidfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: lifetime.as_raw_fd(),
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    },
+                ];
+                // Blocks with zero periodic wakeups until child exits, lifetime pipe closes, or signal interrupts.
+                let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            } else {
+                thread::sleep(Duration::from_millis(20));
+            }
         };
+        if child_pidfd >= 0 {
+            unsafe { libc::close(child_pidfd) };
+        }
 
         if !cleanup(group)? {
             return Err(());
@@ -368,8 +389,17 @@ mod unix_guard {
         {
             return Err(());
         }
-        value.write_all(&frame).map_err(|_| ())?;
-        value.sync_all().map_err(|_| ())
+        value.write_all(&frame).map_err(|_| ())
+    }
+
+    fn open_pidfd(pid: i32) -> libc::c_int {
+        let fd = unsafe {
+            libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint)
+        } as libc::c_int;
+        if fd >= 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        fd
     }
 
     fn set_subreaper() -> Result<(), ()> {

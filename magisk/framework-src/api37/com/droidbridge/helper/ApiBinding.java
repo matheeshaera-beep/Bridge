@@ -45,6 +45,15 @@ final class ApiBinding implements PlatformBinding {
     }
 
     @Override
+    public synchronized void unregisterListener() throws RemoteException {
+        if (listener != null) {
+            Listener current = listener;
+            listener = null;
+            requireNotifications().unregisterListener(current, 0);
+        }
+    }
+
+    @Override
     public void probeListener() throws RemoteException {
         Listener probe = new Listener(NotificationSink.NONE);
         INotificationManager manager = requireNotifications();

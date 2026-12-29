@@ -44,6 +44,9 @@ class DroidBridgeNotificationListenerService : NotificationListenerService() {
     private val announcements = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val operations by lazy {
         NotificationOperationSurface(ListenerPlatform(), graph().hostController::validatesFence) {
+            if (!com.droidbridge.standalone.execution.android.NativeAndroidExecutionDispatcher.notificationsWanted) {
+                return@NotificationOperationSurface
+            }
             announcements.launch {
                 NativeRuntime.nativeNotificationPosted(it.packageName, it.title.orEmpty(), it.text.orEmpty())
             }

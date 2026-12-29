@@ -161,9 +161,17 @@ where
         // After a failed canonical write, each pass first proves the store takes writes again;
         // until it does the pass fails and the loop's backoff paces the next probe.
         self.core.recover_store().await?;
-        if !self.core.admission_open() {
-            // What comes due during maintenance stays due; reopening admission is a change too.
+        if !self.core.admission_open() || self.core.power_paused() {
+            // What comes due during maintenance or power-off stays due; disarm wake and drop
+            // event subscriptions so idle battery use is zero until admission reopens.
+            if let Some(projection) = projection
+                && armed.as_ref().is_some_and(Option::is_some)
+            {
+                let _ = projection.arm(None);
+            }
             *armed = None;
+            *network = None;
+            self.core.notification_events().want(false);
             changes.notified().await;
             return Ok(());
         }

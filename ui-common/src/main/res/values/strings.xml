@@ -168,7 +168,10 @@
     <string name="home_all_ready">Everything is ready</string>
     <string name="home_attention">Needs attention</string>
     <string name="home_mcp">Local MCP</string>
+    <string name="home_power_toggle_description">Toggle DroidBridge on or off</string>
     <string name="home_state_no_agent">No agent connected</string>
+    <string name="home_state_off">Turned off</string>
+    <string name="home_state_off_detail">All connections and background tasks are paused</string>
     <string name="home_state_usable">Ready to use</string>
     <string name="home_state_waiting">On, waiting for an agent</string>
     <string name="home_updates">Updates &amp; compatibility</string>

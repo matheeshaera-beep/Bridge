@@ -5,7 +5,10 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -332,10 +335,46 @@ class SecondScreenWindow private constructor(
         remove(shown?.placed)
         updates = scope.launch(Dispatchers.Default) {
             while (isActive) {
+                if (!powerManager.isInteractive) {
+                    awaitInteractive()
+                    continue
+                }
                 delay(DARK_POLL_MS)
                 if (powerManager.isInteractive) next.refresh()
             }
         }
+    }
+
+    /** Suspends with zero polling wakeups until the screen turns back on. */
+    private suspend fun awaitInteractive() {
+        if (powerManager.isInteractive) return
+        val receiverContext = windowContext.applicationContext ?: windowContext
+        val registered = kotlinx.coroutines.suspendCancellableCoroutine<Boolean> { continuation ->
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (continuation.isActive) {
+                        runCatching { receiverContext.unregisterReceiver(this) }
+                        continuation.resumeWith(Result.success(true))
+                    }
+                }
+            }
+            val filter = IntentFilter(Intent.ACTION_SCREEN_ON)
+            runCatching {
+                receiverContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            }.onFailure {
+                if (continuation.isActive) continuation.resumeWith(Result.success(false))
+                return@suspendCancellableCoroutine
+            }
+            if (powerManager.isInteractive && continuation.isActive) {
+                runCatching { receiverContext.unregisterReceiver(receiver) }
+                continuation.resumeWith(Result.success(true))
+                return@suspendCancellableCoroutine
+            }
+            continuation.invokeOnCancellation {
+                runCatching { receiverContext.unregisterReceiver(receiver) }
+            }
+        }
+        if (!registered) delay(DARK_POLL_MS)
     }
 
     private fun remove(left: Placement? = null) {
@@ -378,7 +417,7 @@ class SecondScreenWindow private constructor(
         var polls = 0
         while (scope.isActive) {
             if (!powerManager.isInteractive) {
-                delay(DARK_POLL_MS)
+                awaitInteractive()
                 continue
             }
             val current = source ?: return

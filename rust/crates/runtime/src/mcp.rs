@@ -730,7 +730,7 @@ impl<H: McpHost> McpFacade<H> {
             "initialize" => return self.initialize(id, params),
             "ping" => return rpc_result(id, json!({})),
             "tools/list" => self.list_tools(id, params),
-            "tools/call" => self.call_tool(id, params, true, caller).await,
+            "tools/call" => return self.call_tool(id, params, true, caller).await,
             "resources/list" => self.list_resources(id, params).await,
             "resources/read" => self.read_resource(id, params, true).await,
             _ => return rpc_error(200, id, METHOD_NOT_FOUND, "Method not found", None),
@@ -967,15 +967,17 @@ impl<H: McpHost> McpFacade<H> {
                         &operation,
                         ErrorCode::InternalError,
                         "a request id could not be minted",
+                        legacy,
                     );
                 }
             },
         };
         let mut payload = arguments.clone();
         payload.insert("tool".to_owned(), Value::String(name.to_owned()));
+        let payload_value = Value::Object(payload);
         // The arguments must be exactly this tool's generated `{action,input}` union; decoding
         // through the Contract type applies the same schema the tool definition advertises.
-        let call = match serde_json::from_value::<PublicPayload>(Value::Object(payload.clone())) {
+        let call = match <PublicPayload as serde::Deserialize>::deserialize(&payload_value) {
             Ok(call) => call,
             Err(error) => {
                 let (field, reason) = self.refused_arguments(name, arguments, error.to_string());
@@ -995,7 +997,7 @@ impl<H: McpHost> McpFacade<H> {
             "protocol_version": 1,
             "request_id": request_id,
             "caller": caller.id,
-            "payload": Value::Object(payload),
+            "payload": payload_value,
         });
         if let Some(agent) = &caller.agent {
             envelope["agent"] = Value::from(agent.as_ref());
@@ -1009,6 +1011,7 @@ impl<H: McpHost> McpFacade<H> {
                 false,
                 &request_id,
                 CallStage::NotSent,
+                legacy,
             );
         };
         let mut activity = activity_log::begin(
@@ -1033,6 +1036,7 @@ impl<H: McpHost> McpFacade<H> {
                     retryable,
                     &request_id,
                     CallStage::Unknown,
+                    legacy,
                 );
             }
         };
@@ -1045,6 +1049,7 @@ impl<H: McpHost> McpFacade<H> {
                 false,
                 &request_id,
                 CallStage::Unknown,
+                legacy,
             );
         };
         let (structured, is_error) = match response.get("outcome").and_then(Value::as_str) {
@@ -1059,6 +1064,7 @@ impl<H: McpHost> McpFacade<H> {
                         false,
                         &request_id,
                         CallStage::Unknown,
+                        legacy,
                     );
                 }
             },
@@ -1083,6 +1089,7 @@ impl<H: McpHost> McpFacade<H> {
                         false,
                         &request_id,
                         CallStage::Unknown,
+                        legacy,
                     );
                 }
             },
@@ -1095,6 +1102,7 @@ impl<H: McpHost> McpFacade<H> {
                     false,
                     &request_id,
                     CallStage::Unknown,
+                    legacy,
                 );
             }
         };
@@ -1146,6 +1154,7 @@ impl<H: McpHost> McpFacade<H> {
                         false,
                         &request_id,
                         CallStage::Completed,
+                        legacy,
                     );
                 }
             }
@@ -1185,6 +1194,7 @@ impl<H: McpHost> McpFacade<H> {
                 false,
                 &request_id,
                 CallStage::Completed,
+                legacy,
             );
         };
         let mut content = vec![json!({"type": "text", "text": text})];
@@ -1201,22 +1211,22 @@ impl<H: McpHost> McpFacade<H> {
                         false,
                         &request_id,
                         CallStage::Completed,
+                        legacy,
                     );
                 }
             }
         }
         content.push(stage_note(&request_id, stage));
         let response_id = id.clone();
-        let response = rpc_result(
-            id,
-            json!({
-                "resultType": "complete",
-                "content": content,
-                "structuredContent": structured,
-                "isError": is_error,
-                "_meta": meta,
-            }),
-        );
+        let mut result_body = Map::with_capacity(5);
+        if !legacy {
+            result_body.insert("resultType".to_owned(), Value::String("complete".to_owned()));
+        }
+        result_body.insert("content".to_owned(), Value::Array(content));
+        result_body.insert("structuredContent".to_owned(), structured);
+        result_body.insert("isError".to_owned(), Value::Bool(is_error));
+        result_body.insert("_meta".to_owned(), meta);
+        let response = rpc_result(id, Value::Object(result_body));
         if response
             .body
             .as_ref()
@@ -1230,6 +1240,7 @@ impl<H: McpHost> McpFacade<H> {
                 false,
                 &request_id,
                 CallStage::Completed,
+                legacy,
             );
         }
         response
@@ -1244,8 +1255,9 @@ impl<H: McpHost> McpFacade<H> {
         operation: &str,
         code: ErrorCode,
         message: &str,
+        legacy: bool,
     ) -> McpResponse {
-        self.tool_failure_with(id, operation, code, message, false)
+        self.tool_failure_with(id, operation, code, message, false, legacy)
     }
 
     fn tool_failure_with(
@@ -1255,6 +1267,7 @@ impl<H: McpHost> McpFacade<H> {
         code: ErrorCode,
         message: &str,
         retryable: bool,
+        legacy: bool,
     ) -> McpResponse {
         self.failure_reply(
             id,
@@ -1264,6 +1277,7 @@ impl<H: McpHost> McpFacade<H> {
             retryable,
             None,
             self.server_meta(),
+            legacy,
         )
     }
 
@@ -1278,6 +1292,7 @@ impl<H: McpHost> McpFacade<H> {
         retryable: bool,
         request_id: &RequestId,
         stage: CallStage,
+        legacy: bool,
     ) -> McpResponse {
         self.failure_reply(
             id,
@@ -1287,6 +1302,7 @@ impl<H: McpHost> McpFacade<H> {
             retryable,
             Some((request_id, stage)),
             self.call_meta(request_id, stage),
+            legacy,
         )
     }
 
@@ -1300,6 +1316,7 @@ impl<H: McpHost> McpFacade<H> {
         retryable: bool,
         call: Option<(&RequestId, CallStage)>,
         meta: Value,
+        legacy: bool,
     ) -> McpResponse {
         let structured = json!({
             "code": code,
@@ -1311,16 +1328,15 @@ impl<H: McpHost> McpFacade<H> {
         if let Some((request_id, stage)) = call {
             content.push(stage_note(request_id, stage));
         }
-        rpc_result(
-            id,
-            json!({
-                "resultType": "complete",
-                "content": content,
-                "structuredContent": structured,
-                "isError": true,
-                "_meta": meta,
-            }),
-        )
+        let mut result_body = Map::with_capacity(5);
+        if !legacy {
+            result_body.insert("resultType".to_owned(), Value::String("complete".to_owned()));
+        }
+        result_body.insert("content".to_owned(), Value::Array(content));
+        result_body.insert("structuredContent".to_owned(), structured);
+        result_body.insert("isError".to_owned(), Value::Bool(true));
+        result_body.insert("_meta".to_owned(), meta);
+        rpc_result(id, Value::Object(result_body))
     }
 
     /// The server metadata plus the call's request id and the stage it reached, so a caller can

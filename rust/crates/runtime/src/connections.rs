@@ -54,6 +54,9 @@ pub struct AgentConnections<H> {
 /// The operation after which the Runtime's host calls [crate::stop_choice_changed].
 pub const STOP_CONTROLS_SET: &str = "stop_controls_set";
 
+/// The operation after which the host suspends or resumes background helpers and automations.
+pub const POWER_SET_ENABLED: &str = "power_set_enabled";
+
 /// The host that serves a connection, or why none does when the reason is worth telling.
 enum Service<H> {
     Served(H),
@@ -74,6 +77,7 @@ enum DefaultNetwork {
 struct State<H> {
     activity: Arc<ActivityLog>,
     settings: ConnectionSettings,
+    power_enabled: bool,
     default_port: u16,
     product_version: String,
     service: [Service<H>; 3],
@@ -94,12 +98,16 @@ impl<H: McpHost + Clone + 'static> AgentConnections<H> {
         remote.set_tsnet_binary(config.tsnet_binary);
         remote.set_cloudflared(config.cloudflared);
         let activity = Arc::new(ActivityLog::new(&config.base));
+        let stop_controls = StopControls::new(&config.base);
+        let settings = ConnectionSettings::new(config.base, config.tunnel_key_seal);
+        let power_enabled = settings.power().map_or(true, |power| power.enabled);
         Self {
-            stop_controls: StopControls::new(&config.base),
+            stop_controls,
             activity: Arc::clone(&activity),
             state: Arc::new(Mutex::new(State {
                 activity,
-                settings: ConnectionSettings::new(config.base, config.tunnel_key_seal),
+                settings,
+                power_enabled,
                 default_port: config.port,
                 product_version: config.product_version,
                 service: [const { Service::Withheld(None) }; 3],
@@ -112,6 +120,11 @@ impl<H: McpHost + Clone + 'static> AgentConnections<H> {
                 remote,
             })),
         }
+    }
+
+    /// Whether the Home master power switch is currently on.
+    pub fn is_power_enabled(&self) -> bool {
+        self.state().power_enabled
     }
 
     /// Serves every enabled connection from [host], or none while there is no host; both stop what
@@ -159,9 +172,16 @@ impl<H: McpHost + Clone + 'static> AgentConnections<H> {
             return;
         }
         let known = state.network != DefaultNetwork::Unwatched;
+        let was_lost = state.network == DefaultNetwork::Lost;
         state.network = next;
         if known || state.network == DefaultNetwork::Lost {
             state.stop_tunnel();
+        }
+        if state.network == DefaultNetwork::Lost {
+            state.remote.suspend();
+            state.reconcile_listener();
+        } else if was_lost {
+            state.reconcile_remote(&self.state);
         }
         state.reconcile_tunnel();
     }
@@ -278,6 +298,10 @@ impl<H: McpHost + Clone + 'static> AgentConnections<H> {
                         })
                     })
             }
+            "power_state" => Some(self.state().power_state()),
+            POWER_SET_ENABLED => {
+                flag("enabled").map(|enabled| self.state().power_set_enabled(&self.state, enabled))
+            }
             _ => return None,
         };
         Some(answered.unwrap_or_else(|| failure("INVALID_PAYLOAD")))
@@ -311,6 +335,28 @@ fn lock<H>(state: &Mutex<State<H>>) -> MutexGuard<'_, State<H>> {
 }
 
 impl<H: McpHost + Clone + 'static> State<H> {
+    fn power_state(&self) -> Value {
+        json!({
+            "schema_version": 1,
+            "enabled": self.power_enabled,
+        })
+    }
+
+    fn power_set_enabled(&mut self, shared: &Arc<Mutex<Self>>, enabled: bool) -> Value {
+        if self.settings.commit_power(enabled).is_err() {
+            return failure("IO_ERROR");
+        }
+        self.power_enabled = enabled;
+        if enabled {
+            self.reconcile(shared);
+        } else {
+            self.stop_listener();
+            self.stop_tunnel();
+            self.remote.suspend();
+        }
+        self.power_state()
+    }
+
     fn host(&self, connection: AgentConnection) -> Option<&H> {
         match &self.service[connection as usize] {
             Service::Served(host) => Some(host),
@@ -332,6 +378,9 @@ impl<H: McpHost + Clone + 'static> State<H> {
     }
 
     fn is_enabled(&self, connection: AgentConnection) -> bool {
+        if !self.power_enabled {
+            return false;
+        }
         match connection {
             AgentConnection::Local => self.settings.mcp().is_ok_and(|settings| settings.enabled),
             AgentConnection::Tunnel => self
@@ -343,6 +392,9 @@ impl<H: McpHost + Clone + 'static> State<H> {
     }
 
     fn is_held(&self, connection: AgentConnection) -> bool {
+        if !self.power_enabled {
+            return false;
+        }
         match connection {
             AgentConnection::Local => self.local_running(),
             AgentConnection::Tunnel => self.serves(connection) && self.is_enabled(connection),
@@ -392,7 +444,13 @@ impl<H: McpHost + Clone + 'static> State<H> {
     }
 
     fn reconcile_remote(&mut self, shared: &Arc<Mutex<Self>>) {
-        if !self.serves(AgentConnection::Remote) {
+        if !self.power_enabled
+            || !self.serves(AgentConnection::Remote)
+            || self.network == DefaultNetwork::Lost
+        {
+            if !self.power_enabled || self.network == DefaultNetwork::Lost {
+                self.remote.suspend();
+            }
             self.reconcile_listener();
             return;
         }
@@ -499,8 +557,8 @@ impl<H: McpHost + Clone + 'static> State<H> {
     }
 
     fn mcp_status(&self, enabled: bool) -> Value {
-        let running = enabled && self.local_running();
-        let reason = if !enabled || running {
+        let running = self.power_enabled && enabled && self.local_running();
+        let reason = if !enabled || !self.power_enabled || running {
             None
         } else if self.serves(AgentConnection::Local) {
             Some(LISTENER_FAILED)
@@ -596,7 +654,7 @@ impl<H: McpHost + Clone + 'static> State<H> {
         let settings = settings.map(|settings| self.keep_first_call(settings, observed_call));
         let enabled = settings.as_ref().is_some_and(|settings| settings.enabled);
         let native = self.tunnel.as_ref().map(|(tunnel, _)| tunnel.state());
-        let reason = if !enabled {
+        let reason = if !enabled || !self.power_enabled {
             None
         } else if !self.serves(AgentConnection::Tunnel) {
             self.withheld_reason(AgentConnection::Tunnel)
@@ -605,7 +663,7 @@ impl<H: McpHost + Clone + 'static> State<H> {
         } else {
             self.tunnel_failure
         };
-        let state = match (enabled, reason, native) {
+        let state = match (enabled && self.power_enabled, reason, native) {
             (false, _, _) => "stopped",
             (true, Some(_), _) => "failed",
             (true, None, Some("running")) => "running",
@@ -641,6 +699,10 @@ impl<H: McpHost + Clone + 'static> State<H> {
 
     /// Keeps the loopback HTTP listener alive while either Local MCP or remote access is served.
     fn reconcile_listener(&mut self) {
+        if !self.power_enabled {
+            self.stop_listener();
+            return;
+        }
         let token = self
             .settings
             .mcp()
@@ -688,8 +750,13 @@ impl<H: McpHost + Clone + 'static> State<H> {
     }
 
     fn remote_settings(&self) -> Value {
-        self.remote
-            .settings_json(self.listener.is_some(), self.port())
+        let mut reply = self
+            .remote
+            .settings_json(self.listener.is_some(), self.port());
+        if !self.power_enabled && reply.get("error").is_none() {
+            reply["state"] = Value::String("off".to_owned());
+        }
+        reply
     }
 
     /// Commits the transport and what it needs; a first configuration turns remote access on.
@@ -770,7 +837,8 @@ impl<H: McpHost + Clone + 'static> State<H> {
 
     fn reconcile_tunnel(&mut self) {
         let settings = self.settings.tunnel().ok().flatten().filter(|settings| {
-            settings.enabled
+            self.power_enabled
+                && settings.enabled
                 && self.serves(AgentConnection::Tunnel)
                 && self.network != DefaultNetwork::Lost
         });
@@ -1638,6 +1706,58 @@ mod tests {
         std::fs::remove_dir(base.join("activity.jsonl")).unwrap();
         assert!(connections.clear_for_reset().get("error").is_none());
         drop(connections);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn master_power_toggle_suspends_and_restores_without_erasing_settings() {
+        let (base, port) = fresh("power_toggle");
+        let connections = serving_nothing(&base, port, None);
+        connections.attach(Some(Host));
+        assert_eq!(connections.run("power_state", json!({}))["enabled"], true);
+        assert!(connections.is_power_enabled());
+
+        connections.run("mcp_set_enabled", json!({"enabled": true}));
+        let token = connections.run("mcp_reveal_token", json!({}))["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(mcp_call_at(port, &format!("127.0.0.1:{port}"), &token).status, 200);
+        assert!(connections.is_enabled(AgentConnection::Local));
+        assert!(connections.is_held(AgentConnection::Local));
+
+        // Switching master power OFF stops listeners without erasing saved mcp.json.
+        assert_eq!(
+            connections.run("power_set_enabled", json!({"enabled": false}))["enabled"],
+            false
+        );
+        assert!(!connections.is_power_enabled());
+        assert!(!connections.is_enabled(AgentConnection::Local));
+        assert!(!connections.is_held(AgentConnection::Local));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        let mcp = connections.run("mcp_settings", json!({}));
+        assert_eq!(mcp["enabled"], true);
+        assert_eq!(mcp["listener"], "stopped");
+        assert!(mcp.get("reason").is_none());
+
+        // Persisted OFF state survives a fresh restart.
+        drop(connections);
+        let restarted = serving_nothing(&base, port, None);
+        restarted.attach(Some(Host));
+        assert!(!restarted.is_power_enabled());
+        assert_eq!(restarted.run("power_state", json!({}))["enabled"], false);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+
+        // Switching master power back ON restores Local MCP immediately.
+        assert_eq!(
+            restarted.run("power_set_enabled", json!({"enabled": true}))["enabled"],
+            true
+        );
+        assert!(restarted.is_power_enabled());
+        assert!(restarted.is_held(AgentConnection::Local));
+        assert_eq!(mcp_call_at(port, &format!("127.0.0.1:{port}"), &token).status, 200);
+
+        drop(restarted);
         std::fs::remove_dir_all(base).unwrap();
     }
 

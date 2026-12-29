@@ -14,7 +14,7 @@ use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -83,7 +83,17 @@ struct Cleared {
     cleared_at_epoch_ms: u64,
 }
 
+enum LogCommand {
+    Append(Activity),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
 pub struct ActivityLog {
+    inner: Arc<ActivityLogInner>,
+    writer: Mutex<Option<std::sync::mpsc::Sender<LogCommand>>>,
+}
+
+struct ActivityLogInner {
     path: PathBuf,
     /// How many lines the file has, once it was read.
     lines: Mutex<Option<usize>>,
@@ -111,11 +121,9 @@ impl ActivityEntry<'_> {
 
 impl Drop for ActivityEntry<'_> {
     fn drop(&mut self) {
-        // The call itself was served, so its answer does not depend on this.
-        if let Some(log) = self.log
-            && let Err(error) = log.append(&self.activity)
-        {
-            eprintln!("droidbridge: activity was not recorded: {error}");
+        // The call itself was served, so its answer does not depend on blocking for disk I/O.
+        if let Some(log) = self.log {
+            log.enqueue(self.activity.clone());
         }
     }
 }
@@ -260,16 +268,82 @@ fn now_ms() -> u64 {
 impl ActivityLog {
     pub fn new(base: &Path) -> Self {
         Self {
-            path: base.join(FILE),
-            lines: Mutex::new(None),
+            inner: Arc::new(ActivityLogInner {
+                path: base.join(FILE),
+                lines: Mutex::new(None),
+            }),
+            writer: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(&self, activity: Activity) {
+        let mut slot = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<LogCommand>();
+            let inner = Arc::clone(&self.inner);
+            if std::thread::Builder::new()
+                .name("droidbridge-activity-log".to_owned())
+                .spawn(move || {
+                    while let Ok(command) = rx.recv() {
+                        match command {
+                            LogCommand::Append(first) => {
+                                let mut batch = vec![first];
+                                let mut flushes = Vec::new();
+                                while let Ok(next) = rx.try_recv() {
+                                    match next {
+                                        LogCommand::Append(entry) => batch.push(entry),
+                                        LogCommand::Flush(done) => flushes.push(done),
+                                    }
+                                }
+                                if let Err(error) = inner.append_batch(&batch) {
+                                    eprintln!("droidbridge: activity was not recorded: {error}");
+                                }
+                                for done in flushes {
+                                    let _ = done.send(());
+                                }
+                            }
+                            LogCommand::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                *slot = Some(tx);
+            }
+        }
+        if let Some(tx) = slot.as_ref()
+            && tx.send(LogCommand::Append(activity.clone())).is_ok()
+        {
+            return;
+        }
+        drop(slot);
+        if let Err(error) = self.inner.append_batch(&[activity]) {
+            eprintln!("droidbridge: activity was not recorded: {error}");
+        }
+    }
+
+    fn flush_pending(&self) {
+        let sender = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(tx) = sender {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            if tx.send(LogCommand::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
         }
     }
 
     /// The newest first, by when they began: a call is recorded as it ends. Each names its subject in
     /// one [line], because this is read over and over; [Self::entry] has the whole.
     pub(crate) fn recent(&self) -> Result<Recorded, DomainError> {
-        let _lines = self.lines();
-        let recorded = self.read().map_err(|error| failed(&error))?;
+        self.flush_pending();
+        let _lines = self.inner.lines();
+        let recorded = self.inner.read().map_err(|error| failed(&error))?;
         let mut entries = newest(&recorded);
         for entry in &mut entries {
             entry.subject = entry.subject.as_deref().map(line);
@@ -282,42 +356,65 @@ impl ActivityLog {
 
     /// One call with its whole subject, or none once it is no longer kept.
     pub(crate) fn entry(&self, id: &str) -> Result<Option<Activity>, DomainError> {
-        let _lines = self.lines();
-        let recorded = self.read().map_err(|error| failed(&error))?;
+        self.flush_pending();
+        let _lines = self.inner.lines();
+        let recorded = self.inner.read().map_err(|error| failed(&error))?;
         Ok(newest(&recorded)
             .into_iter()
             .find(|activity| activity.id.as_deref() == Some(id)))
     }
 
     pub fn clear(&self) -> Result<(), DomainError> {
-        let mut lines = self.lines();
+        self.flush_pending();
+        let mut lines = self.inner.lines();
         let mark = Cleared {
             cleared_at_epoch_ms: now_ms(),
         };
-        self.replace(Some(&mark), &[])
+        self.inner
+            .replace(Some(&mark), &[])
             .map_err(|error| failed(&error))?;
         *lines = Some(1);
         Ok(())
     }
+}
 
-    fn append(&self, activity: &Activity) -> io::Result<()> {
+impl Drop for ActivityLog {
+    fn drop(&mut self) {
+        self.flush_pending();
+    }
+}
+
+impl ActivityLogInner {
+    fn append_batch(&self, activities: &[Activity]) -> io::Result<()> {
         let mut lines = self.lines();
-        let known = match *lines {
+        let mut known = match *lines {
             Some(known) => known,
             None => self.read()?.len(),
         };
-        let mut line = serde_json::to_string(activity)?;
-        line.push('\n');
-        owner_only(fs::OpenOptions::new().append(true).create(true))
-            .open(&self.path)?
-            .write_all(line.as_bytes())?;
-        *lines = Some(known + 1);
-        if known + 1 >= REWRITTEN_AT {
-            let recorded = self.read()?;
-            let (mark, kept) = (cleared(&recorded), newest(&recorded));
-            self.replace(mark.as_ref(), &kept)?;
-            *lines = Some(kept.len() + usize::from(mark.is_some()));
+        let mut file = owner_only(fs::OpenOptions::new().append(true).create(true))
+            .open(&self.path)?;
+        let mut buffer = String::new();
+        for activity in activities {
+            buffer.push_str(&serde_json::to_string(activity)?);
+            buffer.push('\n');
+            known += 1;
+            if known >= REWRITTEN_AT {
+                file.write_all(buffer.as_bytes())?;
+                buffer.clear();
+                drop(file);
+                let recorded = self.read()?;
+                let (mark, kept) = (cleared(&recorded), newest(&recorded));
+                self.replace(mark.as_ref(), &kept)?;
+                known = kept.len() + usize::from(mark.is_some());
+                *lines = Some(known);
+                file = owner_only(fs::OpenOptions::new().append(true).create(true))
+                    .open(&self.path)?;
+            }
         }
+        if !buffer.is_empty() {
+            file.write_all(buffer.as_bytes())?;
+        }
+        *lines = Some(known);
         Ok(())
     }
 
@@ -357,6 +454,14 @@ impl ActivityLog {
 
     fn lines(&self) -> MutexGuard<'_, Option<usize>> {
         self.lines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+impl ActivityLog {
+    fn read(&self) -> io::Result<Vec<String>> {
+        self.flush_pending();
+        self.inner.read()
     }
 }
 
@@ -513,6 +618,7 @@ mod tests {
                 entry.ended(ActivityOutcome::Completed);
             }
         }
+        log.flush_pending();
         let recent = ActivityLog::new(&base).recent().unwrap();
         assert_eq!(recent.cleared_at_epoch_ms, None);
         let recent = recent.entries;

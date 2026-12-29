@@ -58,6 +58,15 @@ pub struct StateStore {
     /// The state file as this process last read or wrote it. The file stays the authority: every
     /// use compares its identity first, under the state lock.
     last: Arc<Mutex<Option<StateFile>>>,
+    /// Last verified (runtime-owner.json, runtime-live.json) file identities for this lease.
+    verified_lease: Arc<Mutex<Option<VerifiedLease>>>,
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedLease {
+    owner_identity: FileIdentity,
+    live_identity: FileIdentity,
+    live: RuntimeLive,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +130,7 @@ impl StateStore {
         Self {
             base,
             last: Arc::default(),
+            verified_lease: Arc::default(),
         }
     }
 
@@ -611,7 +621,7 @@ impl StateStore {
         let written = file
             .write_all(&bytes)
             .map_err(io_error)
-            .and_then(|()| file.sync_all().map_err(io_error));
+            .and_then(|()| file.sync_data().map_err(io_error));
         drop(file);
         if let Err(error) = written {
             discard_temporary(&self.base, &temporary);
@@ -631,7 +641,7 @@ impl StateStore {
             return Err(injected_crash());
         }
         sync_directory(&self.base)?;
-        state_lock.sync()?;
+        drop(state_lock);
         let written = StateFile {
             identity: FileIdentity::read(&state_path)?,
             encoded_bytes: bytes.len() as u64,
@@ -680,8 +690,20 @@ impl StateStore {
                 "lifetime lease belongs to another store",
             ));
         }
-        let owner: RuntimeOwner = read_json(&self.base.join("runtime-owner.json"))?;
-        let live: RuntimeLive = read_json(&self.base.join("runtime-live.json"))?;
+        let owner_path = self.base.join("runtime-owner.json");
+        let live_path = self.base.join("runtime-live.json");
+        let owner_identity = FileIdentity::read(&owner_path)?;
+        let live_identity = FileIdentity::read(&live_path)?;
+        if let Ok(cache) = self.verified_lease.lock()
+            && let Some(verified) = cache.as_ref()
+            && verified.owner_identity == owner_identity
+            && verified.live_identity == live_identity
+            && verified.live == lease.live
+        {
+            return Ok(());
+        }
+        let owner: RuntimeOwner = read_json(&owner_path)?;
+        let live: RuntimeLive = read_json(&live_path)?;
         let fence = WriterFence {
             runtime_epoch: lease.live.runtime_epoch.clone(),
             host: lease.live.host,
@@ -689,10 +711,20 @@ impl StateStore {
             runtime_instance_id: lease.live.runtime_instance_id.clone(),
         };
         if live != lease.live || !fence.matches(&owner, &live) {
+            if let Ok(mut cache) = self.verified_lease.lock() {
+                *cache = None;
+            }
             return Err(DomainError::new(
                 ErrorCode::StaleAuthority,
                 "lifetime lease is stale",
             ));
+        }
+        if let Ok(mut cache) = self.verified_lease.lock() {
+            *cache = Some(VerifiedLease {
+                owner_identity,
+                live_identity,
+                live,
+            });
         }
         Ok(())
     }

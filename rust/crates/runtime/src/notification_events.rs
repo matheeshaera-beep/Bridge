@@ -5,7 +5,7 @@ use contract::ScalarValue;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -37,10 +37,13 @@ impl NotificationPosted {
     }
 }
 
+type WantCallback = Arc<dyn Fn(bool) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct NotificationEvents {
     own_package: Arc<str>,
     wanted: Arc<AtomicBool>,
+    on_want_changed: Arc<StdMutex<Option<WantCallback>>>,
     sender: mpsc::Sender<NotificationPosted>,
     receiver: Arc<Mutex<mpsc::Receiver<NotificationPosted>>>,
 }
@@ -52,9 +55,18 @@ impl NotificationEvents {
         Self {
             own_package: Arc::from(own_package),
             wanted: Arc::default(),
+            on_want_changed: Arc::default(),
             sender,
             receiver: Arc::new(Mutex::new(receiver)),
         }
+    }
+
+    /// Registers a host callback invoked whenever `wanted` transitions between false and true.
+    pub fn on_want_changed(&self, callback: impl Fn(bool) + Send + Sync + 'static) {
+        *self
+            .on_want_changed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(callback));
     }
 
     pub(crate) fn is_own(&self, package: &str) -> bool {
@@ -68,7 +80,17 @@ impl NotificationEvents {
     }
 
     pub(crate) fn want(&self, wanted: bool) {
-        self.wanted.store(wanted, Ordering::Release);
+        let previous = self.wanted.swap(wanted, Ordering::AcqRel);
+        if previous != wanted {
+            let callback = self
+                .on_want_changed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(callback) = callback {
+                callback(wanted);
+            }
+        }
     }
 
     /// Hands one over, unless it is DroidBridge's own, none is wanted or the scheduler is this far

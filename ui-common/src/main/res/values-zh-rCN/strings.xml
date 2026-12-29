@@ -165,7 +165,10 @@
     <string name="home_all_ready">全部就绪</string>
     <string name="home_attention">需要处理</string>
     <string name="home_mcp">本地 MCP</string>
+    <string name="home_power_toggle_description">开启或关闭 DroidBridge</string>
     <string name="home_state_no_agent">未连接智能体</string>
+    <string name="home_state_off">已关闭</string>
+    <string name="home_state_off_detail">所有连接与后台任务已暂停</string>
     <string name="home_state_usable">可用</string>
     <string name="home_state_waiting">已开启，等待智能体</string>
     <string name="home_updates">更新与兼容性</string>

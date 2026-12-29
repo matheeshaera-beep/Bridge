@@ -34,7 +34,7 @@ const API_BASE_URL: &str = "https://127.0.0.1:9/";
 const CLIENT_NAME: &str = "droidbridge-android";
 const WIRE_PROTOCOL_VERSION: &str = "2026-08-25";
 const POLL_LIMIT: usize = 8;
-const POLL_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_TIMEOUT: Duration = Duration::from_secs(55);
 const POLL_GUARDRAIL: Duration = Duration::from_secs(10);
 const RESPONSE_ATTEMPTS: usize = 3;
 const MAX_POLL_BODY_BYTES: usize = MCP_BODY_LIMIT_BYTES * 25 + 64 * 1024;
@@ -1576,8 +1576,8 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 }
 
 fn retry_delay(failure_count: u32, instance_id: Uuid, retry_after: Option<Duration>) -> Duration {
-    let exponent = failure_count.saturating_sub(1).min(6);
-    let base_ms = 250_u64.saturating_mul(1_u64 << exponent).min(10_000);
+    let exponent = failure_count.saturating_sub(1).min(11);
+    let base_ms = 250_u64.saturating_mul(1_u64 << exponent).min(300_000);
     let mut hasher = DefaultHasher::new();
     instance_id.hash(&mut hasher);
     failure_count.hash(&mut hasher);

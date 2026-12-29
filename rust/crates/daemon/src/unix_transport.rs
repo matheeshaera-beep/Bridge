@@ -3,13 +3,13 @@ use contract::ErrorCode;
 use domain::DomainError;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    io::{Read, Write},
+    io::{IoSlice, Read, Write},
     mem::{offset_of, size_of},
     os::fd::{AsRawFd, FromRawFd},
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
 };
 
-pub fn connect_abstract(name: &str) -> std::io::Result<UnixStream> {
+fn abstract_sockaddr(name: &str) -> std::io::Result<(libc::sockaddr_un, libc::socklen_t)> {
     if name.is_empty()
         || name.len() + 1 > size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path)
     {
@@ -18,11 +18,6 @@ pub fn connect_abstract(name: &str) -> std::io::Result<UnixStream> {
             "invalid abstract socket name",
         ));
     }
-    let descriptor =
-        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-    if descriptor < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (target, source) in address.sun_path[1..].iter_mut().zip(name.as_bytes()) {
@@ -30,6 +25,38 @@ pub fn connect_abstract(name: &str) -> std::io::Result<UnixStream> {
     }
     let address_length =
         (offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len()) as libc::socklen_t;
+    Ok((address, address_length))
+}
+
+pub fn bind_abstract(name: &str) -> std::io::Result<UnixListener> {
+    let (address, address_length) = abstract_sockaddr(name)?;
+    let descriptor =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let bound = unsafe {
+        libc::bind(
+            descriptor,
+            std::ptr::addr_of!(address).cast(),
+            address_length,
+        )
+    };
+    if bound != 0 || unsafe { libc::listen(descriptor, 8) } != 0 {
+        let error = std::io::Error::last_os_error();
+        unsafe { libc::close(descriptor) };
+        return Err(error);
+    }
+    Ok(unsafe { UnixListener::from_raw_fd(descriptor) })
+}
+
+pub fn connect_abstract(name: &str) -> std::io::Result<UnixStream> {
+    let (address, address_length) = abstract_sockaddr(name)?;
+    let descriptor =
+        unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     let result = unsafe {
         libc::connect(
             descriptor,
@@ -85,8 +112,35 @@ fn send_body(stream: &mut UnixStream, body: &[u8]) -> Result<(), DomainError> {
     let header = u32::try_from(body.len())
         .map_err(|_| DomainError::new(ErrorCode::ResourceLimit, "IPC frame length overflow"))?
         .to_be_bytes();
-    stream.write_all(&header).map_err(io_error)?;
-    stream.write_all(body).map_err(io_error)
+    let mut header_off = 0;
+    let mut body_off = 0;
+    while header_off < header.len() || body_off < body.len() {
+        let written = if header_off < header.len() {
+            let slices = [
+                IoSlice::new(&header[header_off..]),
+                IoSlice::new(&body[body_off..]),
+            ];
+            stream.write_vectored(&slices)
+        } else {
+            stream.write(&body[body_off..])
+        };
+        match written {
+            Ok(0) => {
+                return Err(io_error(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "IPC write zero",
+                )));
+            }
+            Ok(n) => {
+                let from_header = n.min(header.len() - header_off);
+                header_off += from_header;
+                body_off += n - from_header;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(())
 }
 
 fn receive_body(stream: &mut UnixStream) -> Result<Vec<u8>, DomainError> {

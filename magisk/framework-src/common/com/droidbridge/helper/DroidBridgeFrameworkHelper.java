@@ -4,6 +4,8 @@ import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.EOFException;
@@ -17,6 +19,7 @@ import org.json.JSONObject;
 public final class DroidBridgeFrameworkHelper {
     private static final int MAX_FRAME_BYTES = 1_048_576;
     private static final int MAX_WAITING_NEWS = 64;
+    private static final int SOCKET_BUFFER_BYTES = 16_384;
 
     private DroidBridgeFrameworkHelper() {}
 
@@ -38,8 +41,10 @@ public final class DroidBridgeFrameworkHelper {
             if (socket.getPeerCredentials().getUid() != 0) {
                 throw new SecurityException("framework helper peer is not root");
             }
-            DataOutputStream output = new DataOutputStream(socket.getOutputStream());
-            DataInputStream input = new DataInputStream(socket.getInputStream());
+            DataOutputStream output = new DataOutputStream(
+                new BufferedOutputStream(socket.getOutputStream(), SOCKET_BUFFER_BYTES));
+            DataInputStream input = new DataInputStream(
+                new BufferedInputStream(socket.getInputStream(), SOCKET_BUFFER_BYTES));
             writeFrame(output, new JSONObject()
                 .put("protocol_version", 1)
                 .put("sdk_int", sdkInt)
@@ -67,7 +72,8 @@ public final class DroidBridgeFrameworkHelper {
             if (socket.getPeerCredentials().getUid() != 0) {
                 throw new SecurityException("framework helper peer is not root");
             }
-            DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+            DataOutputStream output = new DataOutputStream(
+                new BufferedOutputStream(socket.getOutputStream(), SOCKET_BUFFER_BYTES));
             while (true) writeFrame(output, news.take());
         } catch (IOException | InterruptedException closed) {
             // The daemon replaces a helper whose connection ends.

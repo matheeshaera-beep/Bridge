@@ -1373,6 +1373,63 @@ fn run_route_observer(socket: OwnedFd, mut stop: UnixStream, ingress: NetworkDef
     }
 }
 
+/// Event-driven watcher for the daemon's default network interface and DNS changes.
+/// Blocks on `NETLINK_ROUTE` `poll(..., -1)` with zero periodic wakeups at idle.
+#[cfg(unix)]
+pub(crate) fn spawn_default_interface_watcher(
+    on_change: impl Fn(Option<String>) + Send + 'static,
+) {
+    let Ok(socket) = open_route_observer() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("droidbridge-net-watch".to_owned())
+        .spawn(move || {
+            if let Ok(initial) = default_interface() {
+                on_change(initial);
+            }
+            let mut notification = [0u8; 8192];
+            let mut descriptor = libc::pollfd {
+                fd: socket.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let ready = unsafe { libc::poll(&mut descriptor, 1, -1) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return;
+                }
+                if descriptor.revents == 0 {
+                    continue;
+                }
+                loop {
+                    let count = unsafe {
+                        libc::recv(
+                            socket.as_raw_fd(),
+                            notification.as_mut_ptr().cast(),
+                            notification.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if count > 0 {
+                        continue;
+                    }
+                    match std::io::Error::last_os_error().raw_os_error() {
+                        Some(libc::EINTR | libc::ENOBUFS) if count < 0 => {}
+                        Some(libc::EAGAIN) if count < 0 => break,
+                        _ => return,
+                    }
+                }
+                if let Ok(interface) = default_interface() {
+                    on_change(interface);
+                }
+            }
+        });
+}
+
 #[cfg(unix)]
 struct NativeRouteObserver {
     stop: UnixStream,
@@ -1774,13 +1831,20 @@ impl<S: NetworkHostSource, B, A: ArtifactPort> NativeNetworkPort<S, B, A> {
         scope: NetworkScope,
     ) -> NetworkInspectSettlement {
         let mut settlement = NetworkInspectSettlement::default();
+        let mut cached_links: Option<Option<SourceDump>> = None;
         for family in scope_families(scope) {
             if !matches!(plan.family(*family), NetworkFamilyPlan::Source(_)) {
                 continue;
             }
             match family {
-                NetworkFamily::Interfaces => settlement.interfaces = self.interfaces(),
-                NetworkFamily::Routes => settlement.routes = self.routes(),
+                NetworkFamily::Interfaces => {
+                    let links = cached_links.get_or_insert_with(|| self.source.link_dump().ok());
+                    settlement.interfaces = links.as_ref().and_then(|links| self.interfaces(links));
+                }
+                NetworkFamily::Routes => {
+                    let links = cached_links.get_or_insert_with(|| self.source.link_dump().ok());
+                    settlement.routes = links.as_ref().and_then(|links| self.routes(links));
+                }
                 NetworkFamily::Dns => settlement.dns = self.dns(execution),
                 NetworkFamily::Sockets => settlement.sockets = self.sockets(),
             }
@@ -1788,8 +1852,7 @@ impl<S: NetworkHostSource, B, A: ArtifactPort> NativeNetworkPort<S, B, A> {
         settlement
     }
 
-    fn interfaces(&self) -> Option<Established<InterfaceEntry>> {
-        let links = self.source.link_dump().ok()?;
+    fn interfaces(&self, links: &SourceDump) -> Option<Established<InterfaceEntry>> {
         let addresses = self.source.address_dump().ok()?;
         let facts = link_facts(
             complete_prefix(&links.bytes),
@@ -1802,9 +1865,8 @@ impl<S: NetworkHostSource, B, A: ArtifactPort> NativeNetworkPort<S, B, A> {
         })
     }
 
-    fn routes(&self) -> Option<Established<RouteEntry>> {
+    fn routes(&self, links: &SourceDump) -> Option<Established<RouteEntry>> {
         let reply = self.source.route_dump().ok()?;
-        let links = self.source.link_dump().ok()?;
         let facts = link_facts(complete_prefix(&links.bytes), &[]).ok()?;
         let entries = route_entries(complete_prefix(&reply.bytes), &facts).ok()?;
         Some(Established {

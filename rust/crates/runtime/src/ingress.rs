@@ -187,6 +187,10 @@ pub(crate) fn decode_public(
             "contract.request",
         )));
     }
+    if let Ok(request) = serde_json::from_slice::<PublicRequest>(encoded) {
+        let operation = request.payload.operation_name().to_owned();
+        return Ok((request, operation));
+    }
     let value: Value = serde_json::from_slice(encoded)
         .map_err(|_| public_failure(None, ErrorCode::InvalidArgument, "contract.request"))?;
     let request_id = value
@@ -212,15 +216,11 @@ pub(crate) fn decode_public(
         })
         .map(|spec| format!("{}.{}", spec.tool, spec.action))
         .unwrap_or_else(|| "contract.request".to_owned());
-    serde_json::from_slice(encoded)
-        .map(|request| (request, operation.clone()))
-        .map_err(|_| {
-            Box::new(public_failure(
-                request_id,
-                ErrorCode::InvalidArgument,
-                &operation,
-            ))
-        })
+    Err(Box::new(public_failure(
+        request_id,
+        ErrorCode::InvalidArgument,
+        &operation,
+    )))
 }
 
 /// A request the Runtime refused carries the Runtime's own reason, so a caller can tell apart two

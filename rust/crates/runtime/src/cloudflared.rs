@@ -19,19 +19,19 @@ const EDGE_HOSTS: [&str; 2] = ["region1.v2.argotunnel.com", "region2.v2.argotunn
 const EDGE_PORT: u16 = 7844;
 const EDGE_ADDRESSES_PER_HOST: usize = 2;
 const READY_TIMEOUT: Duration = Duration::from_millis(300);
-/// How often its readiness is asked, as Cloudflare's own Kubernetes guide does.
-const READY_POLL: Duration = Duration::from_secs(10);
+/// How often its readiness is asked; 60 s avoids waking the CPU every 10 s while still catching outages.
+const READY_POLL: Duration = Duration::from_secs(60);
 /// Longer than it needs to connect. One that is without a connection for so long is started again,
 /// because it keeps the addresses it was given even when they lead nowhere any more, such as the
 /// stand-ins a VPN app made up for them before it was restarted.
-const OUTAGE: Duration = Duration::from_secs(30);
+const OUTAGE: Duration = Duration::from_secs(120);
 /// Cloudflare sends something on every connection each 5 s. After this long without any of it the
 /// connections are dead, though the program calls itself ready: it never tests them, and a VPN app
 /// keeps the near end of them open.
 const QUIET: Duration = Duration::from_secs(20);
 /// Cloudflare does not promise to send that, so a silence this short counts only in a run that was
 /// heard at so many polls in a row.
-const STEADY_POLLS: u32 = 6;
+const STEADY_POLLS: u32 = 3;
 /// In any other run: long enough that starting an idle tunnel again so rarely would do no harm.
 const UNSTEADY_QUIET: Duration = Duration::from_secs(300);
 const MAX_ANSWER_BYTES: u64 = 1_024 * 1_024;
@@ -73,6 +73,7 @@ pub struct CloudflaredHandle {
     token: String,
     metrics: SocketAddr,
     shared: Arc<Mutex<Shared>>,
+    stop_signal: Arc<std::sync::Condvar>,
 }
 
 impl CloudflaredHandle {
@@ -84,7 +85,9 @@ impl CloudflaredHandle {
     ) -> io::Result<Self> {
         let metrics = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
         let shared = Arc::new(Mutex::new(Shared::default()));
+        let stop_signal = Arc::new(std::sync::Condvar::new());
         let watched = Arc::clone(&shared);
+        let watched_signal = Arc::clone(&stop_signal);
         let own_token = token.to_owned();
         let started = Instant::now();
         // This thread starts the program and stays until it ends, because the kernel ends the
@@ -93,15 +96,22 @@ impl CloudflaredHandle {
             .name("droidbridge-cloudflared".to_owned())
             .spawn(move || {
                 let outages = Arc::downgrade(&watched);
+                let outage_signal = Arc::clone(&watched_signal);
                 thread::spawn(move || {
                     let mut is_heard = is_heard(|| {
                         let pid = lock(&*outages.upgrade()?).child.as_ref()?.id();
                         (host.silence)(pid, EDGE_PORT)
                     });
-                    end_on_outage(&outages, READY_POLL, OUTAGE, || {
-                        // Without a network a new start would find no addresses either.
-                        (is_ready(metrics) && is_heard()) || edge_addresses().is_err()
-                    });
+                    end_on_outage_with_signal(
+                        &outages,
+                        &outage_signal,
+                        READY_POLL,
+                        OUTAGE,
+                        || {
+                            // Without a network a new start would find no addresses either.
+                            (is_ready(metrics) && is_heard()) || edge_addresses().is_err()
+                        },
+                    );
                 });
                 if let Err(error) = run(&host.command, &own_token, metrics, &watched) {
                     lock(&watched).error = Some(error.to_string());
@@ -112,6 +122,7 @@ impl CloudflaredHandle {
                     shared.ended = Some(ran);
                     !shared.stopping
                 };
+                watched_signal.notify_all();
                 if unasked {
                     on_exit(ran);
                 }
@@ -120,6 +131,7 @@ impl CloudflaredHandle {
             token: token.to_owned(),
             metrics,
             shared,
+            stop_signal,
         })
     }
 
@@ -129,6 +141,7 @@ impl CloudflaredHandle {
             token: String::new(),
             metrics,
             shared: Arc::default(),
+            stop_signal: Arc::default(),
         }
     }
 
@@ -184,6 +197,8 @@ impl Drop for CloudflaredHandle {
         if let Some(child) = &mut shared.child {
             let _ = child.kill();
         }
+        drop(shared);
+        self.stop_signal.notify_all();
     }
 }
 
@@ -199,7 +214,8 @@ fn run(
 ) -> io::Result<()> {
     let mut command = command()?;
     command.args(["tunnel", "--no-autoupdate", "--protocol", "http2"]);
-    command.args(["--ha-connections", "2", "--metrics", &metrics.to_string()]);
+    // Use 1 edge connection on mobile to halve persistent TCP/HTTP2 heartbeat radio wakeups.
+    command.args(["--ha-connections", "1", "--metrics", &metrics.to_string()]);
     for address in edge_addresses()? {
         command.args(["--edge", &address.to_string()]);
     }
@@ -236,15 +252,41 @@ fn run(
 }
 
 /// Ends the program once `is_fine` has denied it for `outage`; whoever started it starts it again.
+#[cfg_attr(not(test), allow(dead_code))]
 fn end_on_outage(
     shared: &Weak<Mutex<Shared>>,
+    poll: Duration,
+    outage: Duration,
+    is_fine: impl FnMut() -> bool,
+) {
+    let signal = std::sync::Condvar::new();
+    end_on_outage_with_signal(shared, &signal, poll, outage, is_fine);
+}
+
+fn end_on_outage_with_signal(
+    shared: &Weak<Mutex<Shared>>,
+    signal: &std::sync::Condvar,
     poll: Duration,
     outage: Duration,
     mut is_fine: impl FnMut() -> bool,
 ) {
     let mut fine_at = Instant::now();
     loop {
-        thread::sleep(poll);
+        {
+            let Some(strong) = shared.upgrade() else {
+                return;
+            };
+            let guard = lock(&strong);
+            if guard.stopping || guard.ended.is_some() {
+                return;
+            }
+            let (guard, _) = signal
+                .wait_timeout_while(guard, poll, |state| !state.stopping && state.ended.is_none())
+                .unwrap_or_else(PoisonError::into_inner);
+            if guard.stopping || guard.ended.is_some() {
+                return;
+            }
+        }
         let fine = is_fine();
         let Some(shared) = shared.upgrade() else {
             return;

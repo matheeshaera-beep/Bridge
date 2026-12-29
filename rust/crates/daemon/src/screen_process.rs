@@ -94,6 +94,15 @@ impl ScreenProcess {
         answered
     }
 
+    /// Cleanly terminates the screen helper process if running (e.g. when toggled off).
+    pub(crate) fn stop(&self) {
+        if let Ok(mut running) = self.running.lock()
+            && let Some(mut process) = running.take()
+        {
+            let _ = process.leave();
+        }
+    }
+
     fn start(&self) -> Result<Running, DomainError> {
         let mut child = Command::new("/system/bin/app_process")
             .env("CLASSPATH", &self.apk)
@@ -131,8 +140,10 @@ impl Running {
     ) -> Result<SecondScreenReply, DomainError> {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         let length = u32::try_from(request.len()).map_err(|_| unanswered())?;
-        self.send(&length.to_be_bytes(), deadline, claim)?;
-        self.send(request, deadline, claim)?;
+        let mut frame = Vec::with_capacity(4 + request.len());
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(request);
+        self.send(&frame, deadline, claim)?;
         let facts = self.part(deadline, claim)?;
         let image = self.part(deadline, claim)?;
         Ok(SecondScreenReply {

@@ -162,6 +162,8 @@ async fn accept_loop<H: McpHost + 'static>(
         };
         match listener.accept().await {
             Ok((stream, _)) => {
+                // Disable Nagle's algorithm to eliminate up to 40 ms Linux delayed-ACK latency stalls.
+                let _ = stream.set_nodelay(true);
                 let facade = Arc::clone(&facade);
                 let token = Arc::clone(&token);
                 let remote = Arc::clone(&remote);
@@ -205,13 +207,9 @@ async fn respond<H: McpHost>(
         .ok()
         .and_then(|slot| slot.clone())
         .filter(|remote| {
-            let hosts = request
-                .headers()
-                .get_all(header::HOST)
-                .iter()
-                .collect::<Vec<_>>();
-            match hosts.as_slice() {
-                [host] => remote.serves(host.to_str().ok()),
+            let mut hosts = request.headers().get_all(header::HOST).iter();
+            match (hosts.next(), hosts.next()) {
+                (Some(host), None) => remote.serves(host.to_str().ok()),
                 _ => false,
             }
         });
@@ -219,8 +217,7 @@ async fn respond<H: McpHost>(
         return Ok(respond_remote(request, &facade, &remote, &remotes).await);
     }
     // A poisoned or cleared token slot admits no local request.
-    let accepted = || token.read().ok().and_then(|slot| slot.clone());
-    if accepted().is_none() {
+    if token.read().ok().is_none_or(|slot| slot.is_none()) {
         return Ok(empty(StatusCode::NOT_FOUND));
     }
     if request.uri().path() != "/mcp" {
@@ -248,7 +245,7 @@ async fn respond<H: McpHost>(
         Err(_) => return Ok(empty(StatusCode::REQUEST_TIMEOUT)),
     };
     // Read once the body is here: a token replaced while it was sent no longer admits it.
-    let Some(accepted) = accepted() else {
+    let Some(accepted) = token.read().ok().and_then(|slot| slot.clone()) else {
         return Ok(empty(StatusCode::NOT_FOUND));
     };
     let response = facade
@@ -280,15 +277,25 @@ async fn respond<H: McpHost>(
 fn facade_response(response: crate::McpResponse) -> Response<Full<Bytes>> {
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let built = match response.body {
-        Some(body) => Response::builder()
-            .status(status)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body))),
+        Some(body) => {
+            let mut builder = Response::builder()
+                .status(status)
+                .header(header::CONTENT_TYPE, "application/json");
+            // Base64 JPEG payloads are incompressible; skip proxy gzip CPU overhead.
+            if body.len() > 32_768 && contains_bytes(&body, b"\"type\":\"image\"") {
+                builder = builder.header("x-droidbridge-no-compress", "1");
+            }
+            builder.body(Full::new(Bytes::from(body)))
+        }
         None => Response::builder()
             .status(status)
             .body(Full::new(Bytes::new())),
     };
     built.unwrap_or_else(|_| empty(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 /// Serves a request addressed to the public origin: the authorization server answers it, or it is

@@ -8,6 +8,7 @@ import android.os.SystemClock;
 import android.util.Xml;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.io.BufferedOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
@@ -62,7 +63,7 @@ public final class DroidBridgeHierarchyChild {
             Display display = defaultDisplay();
             android.graphics.Point size = new android.graphics.Point();
             display.getRealSize(size);
-            try (FileOutputStream file = new FileOutputStream(output)) {
+            try (BufferedOutputStream file = new BufferedOutputStream(new FileOutputStream(output), 32_768)) {
                 XmlSerializer serializer = Xml.newSerializer();
                 serializer.setOutput(file, "UTF-8");
                 serializer.startDocument("UTF-8", true);
@@ -71,7 +72,7 @@ public final class DroidBridgeHierarchyChild {
                 write(serializer, root, 0, 0, new Rect(0, 0, size.x, size.y), new int[] {0});
                 serializer.endTag("", "hierarchy");
                 serializer.endDocument();
-                file.getFD().sync();
+                file.flush();
             }
         } finally {
             disconnect(automation);

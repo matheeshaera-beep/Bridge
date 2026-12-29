@@ -133,6 +133,8 @@ pub struct ModuleIdentity {
     pub module_id: &'static str,
     pub frontend_package: &'static str,
     pub socket_name: &'static str,
+    /// Abstract socket the daemon passively listens on so the frontend connects immediately without polling.
+    pub daemon_socket_name: &'static str,
 }
 
 impl ModuleIdentity {
@@ -141,6 +143,7 @@ impl ModuleIdentity {
             module_id: "droidbridge",
             frontend_package: "com.droidbridge.root",
             socket_name: "droidbridge.com.droidbridge.root.u0.v1",
+            daemon_socket_name: "droidbridge.com.droidbridge.root.daemon.u0.v1",
         }
     }
 
@@ -149,6 +152,7 @@ impl ModuleIdentity {
             module_id: "droidbridge_debug",
             frontend_package: "com.droidbridge.root.debug",
             socket_name: "droidbridge.com.droidbridge.root.debug.u0.v1",
+            daemon_socket_name: "droidbridge.com.droidbridge.root.debug.daemon.u0.v1",
         }
     }
 

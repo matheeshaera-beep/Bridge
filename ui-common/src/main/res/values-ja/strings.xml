@@ -167,7 +167,10 @@
     <string name="home_all_ready">すべて準備完了</string>
     <string name="home_attention">対応が必要</string>
     <string name="home_mcp">ローカル MCP</string>
+    <string name="home_power_toggle_description">DroidBridge のオン・オフを切り替え</string>
     <string name="home_state_no_agent">エージェント未接続</string>
+    <string name="home_state_off">オフ</string>
+    <string name="home_state_off_detail">すべての接続とバックグラウンド処理は一時停止中です</string>
     <string name="home_state_usable">使用できます</string>
     <string name="home_state_waiting">オン、接続待ち</string>
     <string name="home_updates">更新と互換性</string>

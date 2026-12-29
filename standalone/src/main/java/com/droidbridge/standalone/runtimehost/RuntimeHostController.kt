@@ -25,6 +25,7 @@ import kotlinx.serialization.json.put
 import org.json.JSONObject
 
 private const val DIAGNOSTICS_DEADLINE_MILLIS = 2_000L
+private const val PLATFORM_FACTS_REFRESH_MS = 30_000L
 private const val MAINTENANCE_RESET = """{"schema_version":1,"reset":true}"""
 private const val OWNER_CORRUPT = "owner_corrupt"
 
@@ -69,6 +70,7 @@ internal class RuntimeHostController(
     private val guardScopeSink = AtomicReference<(() -> Unit)?>(null)
     private val apkProjectionReleasedSink = AtomicReference<(() -> Unit)?>(null)
     private val platformGeneration = AtomicLong(0)
+    private val lastPlatformFactsMillis = AtomicLong(0)
     private val capabilityFacts = CapabilityFacts()
     private val maintenanceExecutor = AtomicReference<ExecutorService?>(null)
     private val deviceContext = application.createDeviceProtectedStorageContext()
@@ -159,6 +161,7 @@ internal class RuntimeHostController(
     }
 
     fun registerPlatformFacts() {
+        lastPlatformFactsMillis.set(android.os.SystemClock.elapsedRealtime())
         val generation = platformGeneration.incrementAndGet()
         val localNetwork = if (Build.VERSION.SDK_INT <= 36) {
             "available"
@@ -175,6 +178,14 @@ internal class RuntimeHostController(
         val alarmManager = application.getSystemService(AlarmManager::class.java)
         val exactAlarm = if (alarmManager.canScheduleExactAlarms()) "available" else "unavailable"
         register("automation.exact_alarm", exactAlarm, "PLATFORM_SPECIAL_ACCESS", generation, publish = false)
+    }
+
+    private fun refreshPlatformFactsIfStale() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = lastPlatformFactsMillis.get()
+        if (last == 0L || now - last >= PLATFORM_FACTS_REFRESH_MS) {
+            registerPlatformFacts()
+        }
     }
 
     fun register(
@@ -212,7 +223,7 @@ internal class RuntimeHostController(
         if (!start()) throw RuntimeStartException(runtimeSession.get().startFailure)
         val fence = runtimeSession.get().activeFence ?: throw RuntimeStartException(runtimeSession.get().startFailure)
         frameworkReadySink.get()?.invoke(fence.hostGeneration)
-        registerPlatformFacts()
+        refreshPlatformFactsIfStale()
         return NativeRuntime.nativeSubmit(envelope)
     }
 
