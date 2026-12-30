@@ -355,6 +355,11 @@ impl<H: McpHost + Clone + 'static> AgentConnections<H> {
                 .zip(text("name"))
                 .map(|(client_id, name)| self.state().remote_rename(client_id, name)),
             "remote_clear" => Some(self.state().remote_clear()),
+            "remote_wake_relay" => Some(self.state().remote_wake_relay()),
+            "remote_sleep_relay" => Some(self.state().remote_sleep_relay()),
+            "remote_register_fcm_token" => {
+                text("fcm_token").map(|token| self.state().remote_register_fcm_token(token))
+            }
             "activity" => Some(self.activity()),
             "activity_entry" => text("id").map(|id| self.activity_entry(id)),
             "activity_clear" => Some(self.activity_clear()),
@@ -925,6 +930,30 @@ impl<H: McpHost + Clone + 'static> State<H> {
         // A partly failed clear has already stopped what it removed.
         self.reconcile_listener();
         match cleared {
+            Ok(()) => self.remote_settings(),
+            Err(code) => failure(code),
+        }
+    }
+
+    fn remote_wake_relay(&mut self) -> Value {
+        if !self.power_enabled {
+            return failure("NOT_RUNNING");
+        }
+        match self.remote.wake_push_relay() {
+            Ok(_) => self.remote_settings(),
+            Err(code) => failure(code),
+        }
+    }
+
+    fn remote_sleep_relay(&mut self) -> Value {
+        match self.remote.sleep_push_relay() {
+            Ok(_) => self.remote_settings(),
+            Err(code) => failure(code),
+        }
+    }
+
+    fn remote_register_fcm_token(&mut self, token: &str) -> Value {
+        match self.remote.register_fcm_token(token) {
             Ok(()) => self.remote_settings(),
             Err(code) => failure(code),
         }

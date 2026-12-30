@@ -513,6 +513,15 @@
     <string name="remote_tailscale_open_admin">Open Tailscale DNS settings</string>
     <string name="remote_transport_cloudflare">Cloudflare Tunnel</string>
     <string name="remote_transport_cloudflare_body">Needs a Cloudflare account and your own domain</string>
+    <string name="remote_transport_push_relay">Wake-on-Push (0% Idle)</string>
+    <string name="remote_transport_push_relay_body">Sleeps at 0 mAh and wakes on demand via FCM + free Cloudflare Worker</string>
+    <string name="remote_push_relay_secret">Relay secret</string>
+    <string name="remote_push_relay_secret_saved">Relay secret (saved — leave blank to keep)</string>
+    <string name="remote_transport_ngrok">ngrok (Embedded Rust)</string>
+    <string name="remote_transport_ngrok_body">In-process Rust ngrok SDK — no Go binary or external script</string>
+    <string name="remote_ngrok_token">ngrok authtoken</string>
+    <string name="remote_ngrok_token_saved">ngrok authtoken (saved — leave blank to keep)</string>
+    <string name="remote_ngrok_domain_optional">Static domain (optional)</string>
     <string name="remote_cloudflare_subdomain">Subdomain</string>
     <string name="remote_cloudflare_domain">Domain</string>
     <string name="remote_cloudflare_path">Path</string>

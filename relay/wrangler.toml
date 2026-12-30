@@ -1,0 +1,13 @@
+name = "droidbridge-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[durable_objects]
+bindings = [
+  { name = "DEVICE_RELAY", class_name = "DeviceRelay" }
+]
+
+# SQLite-backed Durable Objects are included on the Cloudflare Workers Free plan (no credit card).
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DeviceRelay"]

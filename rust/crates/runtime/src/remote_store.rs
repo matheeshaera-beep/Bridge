@@ -6,9 +6,10 @@
 //! authority and one file format.
 
 use crate::{
-    CloudflaredHandle, CloudflaredHost, CloudflaredState, OAuthPersistence, OAuthRecords,
-    OAuthServer, PairingSession, RemoteAccessConfig, TsnetHandle, TsnetMode, TsnetPhase,
-    TsnetRoute, clear_tsnet_state, tsnet_state_dir,
+    CloudflaredHandle, CloudflaredHost, CloudflaredState, NgrokHandle, NgrokRoute, NgrokState,
+    OAuthPersistence, OAuthRecords, OAuthServer, PairingSession, PushRelayConfig, PushRelayHandle,
+    PushRelayState, RemoteAccessConfig, TsnetHandle, TsnetMode, TsnetPhase, TsnetRoute,
+    clear_tsnet_state, tsnet_state_dir,
 };
 use contract::ErrorCode;
 use domain::DomainError;
@@ -41,6 +42,8 @@ pub enum RemoteTransport {
     TailscaleFunnel,
     TailscaleTailnet,
     Cloudflare,
+    OnDemandPush,
+    Ngrok,
 }
 
 impl RemoteTransport {
@@ -50,6 +53,8 @@ impl RemoteTransport {
             "tailscale_funnel" => Some(Self::TailscaleFunnel),
             "tailscale_tailnet" => Some(Self::TailscaleTailnet),
             "cloudflare" => Some(Self::Cloudflare),
+            "on_demand_push" => Some(Self::OnDemandPush),
+            "ngrok" => Some(Self::Ngrok),
             _ => None,
         }
     }
@@ -60,12 +65,14 @@ impl RemoteTransport {
             Self::TailscaleFunnel => "tailscale_funnel",
             Self::TailscaleTailnet => "tailscale_tailnet",
             Self::Cloudflare => "cloudflare",
+            Self::OnDemandPush => "on_demand_push",
+            Self::Ngrok => "ngrok",
         }
     }
 
     pub fn tsnet_mode(self) -> Option<TsnetMode> {
         match self {
-            Self::External | Self::Cloudflare => None,
+            Self::External | Self::Cloudflare | Self::OnDemandPush | Self::Ngrok => None,
             Self::TailscaleFunnel => Some(TsnetMode::Funnel),
             Self::TailscaleTailnet => Some(TsnetMode::Tailnet),
         }
@@ -73,6 +80,14 @@ impl RemoteTransport {
 
     pub fn is_tailscale(self) -> bool {
         self.tsnet_mode().is_some()
+    }
+
+    pub fn needs_token(self) -> bool {
+        matches!(self, Self::Cloudflare | Self::OnDemandPush | Self::Ngrok)
+    }
+
+    pub fn allows_empty_origin(self) -> bool {
+        self.is_tailscale() || self == Self::Ngrok
     }
 }
 
@@ -141,14 +156,13 @@ impl RemoteSettings {
     }
 
     pub fn valid(&self) -> bool {
-        let origin_ok = if self.transport.is_tailscale() && self.public_origin.is_empty() {
+        let origin_ok = if self.transport.allows_empty_origin() && self.public_origin.is_empty() {
             true
         } else {
             crate::normalize_public_origin(&self.public_origin).as_ref()
                 == Some(&self.public_origin)
         };
-        let token_ok =
-            (self.transport == RemoteTransport::Cloudflare) != self.tunnel_token.is_empty();
+        let token_ok = self.transport.needs_token() != self.tunnel_token.is_empty();
         let name_ok = crate::device_name(&self.device_name).as_ref() == Some(&self.device_name);
         self.schema_version == SCHEMA_VERSION && origin_ok && token_ok && name_ok
     }
@@ -237,6 +251,29 @@ impl RemoteStore {
         Ok(true)
     }
 
+    /// Commits the ngrok-assigned origin when remote access is enabled in embedded ngrok mode.
+    pub fn commit_ngrok_origin(&self, origin: &str) -> Result<bool, DomainError> {
+        let Some(normalized) = crate::normalize_public_origin(origin) else {
+            return Ok(false);
+        };
+        let _lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut settings) = self.read_unlocked()? else {
+            return Ok(false);
+        };
+        if !settings.enabled || settings.transport != RemoteTransport::Ngrok {
+            return Ok(false);
+        }
+        if settings.public_origin == normalized {
+            return Ok(false);
+        }
+        if !settings.public_origin.is_empty() {
+            settings.records = OAuthRecords::default();
+        }
+        settings.public_origin = normalized;
+        write_owner_only(&self.base, REMOTE_FILE, &settings)?;
+        Ok(true)
+    }
+
     pub fn clear(&self) -> Result<(), DomainError> {
         let _lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         match fs::remove_file(self.base.join(REMOTE_FILE)) {
@@ -298,7 +335,8 @@ impl OAuthPersistence for RemoteRecordsStore {
     }
 }
 
-/// Owns the active `OAuthServer`, optional `TsnetHandle`, and all mutations over one `RemoteStore`.
+/// Owns the active `OAuthServer`, optional transport handles (`tsnet`, `cloudflared`, `push_relay`,
+/// `ngrok`), and all mutations over one `RemoteStore`.
 pub struct RemoteAccessManager {
     store: RemoteStore,
     running: Option<(Arc<OAuthServer>, RemoteAccessConfig)>,
@@ -312,6 +350,10 @@ pub struct RemoteAccessManager {
     cloudflared: Option<CloudflaredHandle>,
     /// Runs in a row that ended early.
     cloudflared_failures: u32,
+    push_relay: Option<PushRelayHandle>,
+    fcm_token: Option<String>,
+    ngrok: Option<NgrokHandle>,
+    ngrok_failures: u32,
     transport_error: Option<String>,
     /// The host stopped serving; a helper that ends or reports only now starts nothing again.
     suspended: bool,
@@ -330,6 +372,10 @@ impl RemoteAccessManager {
             cloudflared_host: None,
             cloudflared: None,
             cloudflared_failures: 0,
+            push_relay: None,
+            fcm_token: None,
+            ngrok: None,
+            ngrok_failures: 0,
             transport_error: None,
             suspended: false,
         }
@@ -337,7 +383,41 @@ impl RemoteAccessManager {
 
     /// Whether a program that carries the transport was started and is started again when it ends.
     pub(crate) fn has_transport_program(&self) -> bool {
-        self.tsnet.is_some() || self.cloudflared.is_some()
+        self.tsnet.is_some()
+            || self.cloudflared.is_some()
+            || self.push_relay.is_some()
+            || self.ngrok.is_some()
+    }
+
+    /// Wakes the dormant Wake-on-Push relay session after an FCM wake arrives.
+    pub fn wake_push_relay(&mut self) -> Result<PushRelayState, &'static str> {
+        let Some(handle) = &self.push_relay else {
+            return Err("NOT_RUNNING");
+        };
+        handle.wake();
+        Ok(handle.state())
+    }
+
+    /// Immediately puts an awake Wake-on-Push relay session back to 0 mAh sleep.
+    pub fn sleep_push_relay(&mut self) -> Result<PushRelayState, &'static str> {
+        let Some(handle) = &self.push_relay else {
+            return Err("NOT_RUNNING");
+        };
+        handle.sleep();
+        Ok(handle.state())
+    }
+
+    /// Stores the latest Android FCM registration token and registers it with the Cloud Wake Relay.
+    pub fn register_fcm_token(&mut self, token: &str) -> Result<(), &'static str> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 {
+            return Err("INVALID_TOKEN");
+        }
+        self.fcm_token = Some(trimmed.to_owned());
+        if let Some(handle) = &self.push_relay {
+            handle.register_fcm_token(trimmed.to_owned());
+        }
+        Ok(())
     }
 
     /// Whether the Tailscale helper is running or configured as the active transport.
@@ -374,6 +454,7 @@ impl RemoteAccessManager {
     /// its public origin and PIN hash are unchanged.
     pub fn reconcile(&mut self) -> Option<Arc<OAuthServer>> {
         self.adopt_tsnet_origin();
+        self.adopt_ngrok_origin();
         let running = self.running.take();
         self.failed = false;
         let next = self.store.read().and_then(|settings| {
@@ -416,6 +497,20 @@ impl RemoteAccessManager {
         }
     }
 
+    fn adopt_ngrok_origin(&self) {
+        let Some(handle) = &self.ngrok else {
+            return;
+        };
+        let wanted = self.store.read().ok().flatten();
+        let own = wanted.is_some_and(|settings| settings.transport == RemoteTransport::Ngrok);
+        if own
+            && let Some(origin) = handle.running_origin()
+            && let Err(error) = self.store.commit_ngrok_origin(&origin)
+        {
+            eprintln!("DroidBridge: ngrok address not saved: {}", error.reason);
+        }
+    }
+
     /// Starts, keeps, or stops the program that carries the committed transport. `on_change` runs
     /// when the Tailscale helper has an address or a program that ended by itself is due again; the
     /// caller reconciles everything it serves.
@@ -427,26 +522,128 @@ impl RemoteAccessManager {
             .ok()
             .flatten()
             .filter(|settings| settings.enabled);
-        let route = settings.as_ref().and_then(|settings| {
+        let tsnet_route = settings.as_ref().and_then(|settings| {
             Some(TsnetRoute {
                 mode: settings.transport.tsnet_mode()?,
                 hostname: settings.helper_name().to_owned(),
                 target: format!("http://127.0.0.1:{port}"),
             })
         });
-        let token = settings
-            .map(|settings| settings.tunnel_token)
-            .filter(|token| !token.is_empty());
-        if route.is_none() {
+        let cf_token = settings
+            .as_ref()
+            .filter(|s| s.transport == RemoteTransport::Cloudflare && !s.tunnel_token.is_empty())
+            .map(|s| s.tunnel_token.clone());
+        let push_config = settings
+            .as_ref()
+            .filter(|s| {
+                s.transport == RemoteTransport::OnDemandPush
+                    && !s.public_origin.is_empty()
+                    && !s.tunnel_token.is_empty()
+            })
+            .map(|s| PushRelayConfig::new(s.public_origin.clone(), s.tunnel_token.clone(), port));
+        let ngrok_route = settings
+            .as_ref()
+            .filter(|s| s.transport == RemoteTransport::Ngrok && !s.tunnel_token.is_empty())
+            .map(|s| {
+                let domain = s
+                    .public_origin
+                    .trim_start_matches("https://")
+                    .trim_end_matches('/')
+                    .to_owned();
+                NgrokRoute {
+                    authtoken: s.tunnel_token.clone(),
+                    domain,
+                    target: format!("http://127.0.0.1:{port}"),
+                }
+            });
+
+        if tsnet_route.is_none() {
             self.tsnet = None;
         }
-        if token.is_none() {
+        if cf_token.is_none() {
             self.cloudflared = None;
         }
-        match (route, token) {
-            (Some(route), _) => self.reconcile_tsnet(route, on_change),
-            (None, Some(token)) => self.reconcile_cloudflared(&token, on_change),
-            (None, None) => self.transport_error = None,
+        if push_config.is_none() {
+            self.push_relay = None;
+        }
+        if ngrok_route.is_none() {
+            self.ngrok = None;
+        }
+
+        if let Some(route) = tsnet_route {
+            self.reconcile_tsnet(route, on_change);
+        } else if let Some(token) = cf_token {
+            self.reconcile_cloudflared(&token, on_change);
+        } else if let Some(config) = push_config {
+            self.reconcile_push_relay(config, on_change);
+        } else if let Some(route) = ngrok_route {
+            self.reconcile_ngrok(route, on_change);
+        } else {
+            self.transport_error = None;
+        }
+    }
+
+    fn reconcile_push_relay(
+        &mut self,
+        config: PushRelayConfig,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if self
+            .push_relay
+            .as_ref()
+            .is_some_and(|handle| *handle.config() == config)
+        {
+            self.transport_error = None;
+            return;
+        }
+        let on_state = Arc::new(move |_state: PushRelayState| {
+            on_change();
+        });
+        match PushRelayHandle::new(config, on_state) {
+            Ok(handle) => {
+                if let Some(fcm_token) = self.fcm_token.clone() {
+                    handle.register_fcm_token(fcm_token);
+                }
+                self.push_relay = Some(handle);
+                self.transport_error = None;
+            }
+            Err(error) => {
+                self.transport_error = Some(format!("cannot initialize push relay: {error}"));
+            }
+        }
+    }
+
+    fn reconcile_ngrok(&mut self, route: NgrokRoute, on_change: Arc<dyn Fn() + Send + Sync>) {
+        if self
+            .ngrok
+            .as_ref()
+            .is_some_and(|handle| *handle.route() == route && handle.ended_after().is_none())
+        {
+            return;
+        }
+        let ended = self.ngrok.take().and_then(|it| it.ended_after());
+        self.ngrok_failures = match ended {
+            Some(ran) if ran < MAX_RETRY_DELAY => self.ngrok_failures.saturating_add(1),
+            _ => 0,
+        };
+        let failures = self.ngrok_failures;
+        let on_running = Arc::clone(&on_change);
+        let on_exit = Box::new(move |ran| {
+            std::thread::sleep(retry_delay(if ran < MAX_RETRY_DELAY {
+                failures
+            } else {
+                0
+            }));
+            on_change();
+        });
+        match NgrokHandle::start(route, on_running, on_exit) {
+            Ok(handle) => {
+                self.ngrok = Some(handle);
+                self.transport_error = None;
+            }
+            Err(error) => {
+                self.transport_error = Some(format!("cannot start embedded ngrok: {error}"));
+            }
         }
     }
 
@@ -535,6 +732,8 @@ impl RemoteAccessManager {
         self.suspended = true;
         self.tsnet = None;
         self.cloudflared = None;
+        self.push_relay = None;
+        self.ngrok = None;
         self.transport_error = None;
         self.running = None;
         self.failed = false;
@@ -552,10 +751,11 @@ impl RemoteAccessManager {
             .is_some_and(|settings| settings.enabled)
     }
 
-    /// Commits the transport and the address, which the user has to name unless Tailscale does; a
-    /// first configuration turns remote access on. Cloudflare needs its tunnel's token, or keeps the
-    /// saved one when `token` is empty. Tailscale takes the device name, which the other transports
-    /// leave as it was. Pairing codes are issued on demand while running.
+    /// Commits the transport and the address, which the user has to name unless Tailscale or
+    /// ephemeral ngrok does; a first configuration turns remote access on. Token-based transports
+    /// (`Cloudflare`, `OnDemandPush`, `Ngrok`) require a token or keep the saved one when `token`
+    /// is empty (and the transport is unchanged). Tailscale takes the device name, which the other
+    /// transports leave as it was. Pairing codes are issued on demand while running.
     pub fn configure(
         &mut self,
         transport: RemoteTransport,
@@ -570,20 +770,32 @@ impl RemoteAccessManager {
         };
         let external_origin = if transport.is_tailscale() {
             None
+        } else if transport == RemoteTransport::Ngrok && public_url.trim().is_empty() {
+            None
         } else {
             Some(crate::normalize_public_origin(public_url).ok_or("INVALID_URL")?)
         };
-        let tunnel_token = if transport != RemoteTransport::Cloudflare {
+        let tunnel_token = if !transport.needs_token() {
             String::new()
         } else if token.trim().is_empty() {
             self.store
                 .read()
                 .map_err(|_| "IO_ERROR")?
+                .filter(|settings| settings.transport == transport)
                 .map(|settings| settings.tunnel_token)
                 .filter(|token| !token.is_empty())
                 .ok_or("INVALID_TOKEN")?
-        } else {
+        } else if transport == RemoteTransport::Cloudflare {
             crate::tunnel_token(token).ok_or("INVALID_TOKEN")?
+        } else {
+            let trimmed = token.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 512
+                || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err("INVALID_TOKEN");
+            }
+            trimmed.to_owned()
         };
         let next = |current: Option<RemoteSettings>| match current {
             Some(mut current) => {
@@ -593,7 +805,7 @@ impl RemoteAccessManager {
                 let next_origin = match external_origin {
                     Some(origin) => origin,
                     None => {
-                        if current.transport.is_tailscale() {
+                        if current.transport == transport && current.transport.allows_empty_origin() {
                             current.public_origin.clone()
                         } else {
                             String::new()
@@ -622,6 +834,12 @@ impl RemoteAccessManager {
         if !transport.is_tailscale() {
             self.tsnet = None;
             self.transport_error = None;
+        }
+        if transport != RemoteTransport::OnDemandPush {
+            self.push_relay = None;
+        }
+        if transport != RemoteTransport::Ngrok {
+            self.ngrok = None;
         }
         let settings = self
             .store
@@ -663,6 +881,8 @@ impl RemoteAccessManager {
         if !enabled {
             self.tsnet = None;
             self.cloudflared = None;
+            self.push_relay = None;
+            self.ngrok = None;
             self.transport_error = None;
         }
         self.reconcile();
@@ -716,6 +936,8 @@ impl RemoteAccessManager {
     pub fn clear(&mut self) -> Result<(), &'static str> {
         self.tsnet = None;
         self.cloudflared = None;
+        self.push_relay = None;
+        self.ngrok = None;
         self.transport_error = None;
         let cleared = self.store.clear();
         // The running server answers only for what is still stored, whichever removal failed.
@@ -749,6 +971,8 @@ impl RemoteAccessManager {
                 "transport": RemoteTransport::TailscaleFunnel.as_wire(),
                 "tsnet_available": tsnet_available,
                 "cloudflared_available": self.cloudflared_host.is_some(),
+                "push_relay_available": true,
+                "ngrok_available": true,
                 "state": "off",
                 "tunnel_target": format!("http://127.0.0.1:{port}"),
                 "clients": [],
@@ -760,6 +984,9 @@ impl RemoteAccessManager {
             .filter(|(_, config)| *config == settings.config());
         let tsnet_status = self.tsnet.as_ref().map(TsnetHandle::status);
         let cloudflared = self.cloudflared.as_ref().map(CloudflaredHandle::state);
+        let push_relay_state = self.push_relay.as_ref().map(PushRelayHandle::state);
+        let push_relay_error = self.push_relay.as_ref().and_then(PushRelayHandle::last_error);
+        let ngrok_state = self.ngrok.as_ref().map(NgrokHandle::state);
         let served = listener_running && running.is_some();
         let state = if !settings.enabled {
             "off"
@@ -775,6 +1002,20 @@ impl RemoteAccessManager {
                     }
                 }
                 Some(CloudflaredState::Connecting) if !self.failed => "starting",
+                _ => "failed",
+            }
+        } else if settings.transport == RemoteTransport::OnDemandPush {
+            if self.failed || !served || self.push_relay.is_none() {
+                "failed"
+            } else {
+                "running"
+            }
+        } else if settings.transport == RemoteTransport::Ngrok {
+            match &ngrok_state {
+                Some(NgrokState::Connected { .. }) if served => "running",
+                Some(NgrokState::Connecting | NgrokState::Connected { .. }) if !self.failed => {
+                    "starting"
+                }
                 _ => "failed",
             }
         } else if settings.transport.is_tailscale() {
@@ -814,10 +1055,15 @@ impl RemoteAccessManager {
             "transport": settings.transport.as_wire(),
             "tsnet_available": tsnet_available,
             "cloudflared_available": self.cloudflared_host.is_some(),
+            "push_relay_available": true,
+            "ngrok_available": true,
             "state": state,
             "tunnel_target": format!("http://127.0.0.1:{port}"),
             "clients": clients,
         });
+        if let Some(relay_state) = push_relay_state {
+            reply["push_relay_state"] = Value::from(relay_state.as_wire());
+        }
         if !settings.device_name.is_empty() {
             reply["device_name"] = Value::from(settings.device_name.clone());
         }
@@ -827,7 +1073,14 @@ impl RemoteAccessManager {
         if !settings.public_origin.is_empty() {
             reply["public_origin"] = Value::from(settings.public_origin.clone());
             reply["endpoint"] = Value::from(format!("{}/mcp", settings.public_origin));
-        } else if let Some(origin) = tsnet_status.as_ref().and_then(|s| s.origin.as_ref()) {
+        } else if let Some(origin) = tsnet_status
+            .as_ref()
+            .and_then(|s| s.origin.as_ref())
+            .or(match &ngrok_state {
+                Some(NgrokState::Connected { origin }) => Some(origin),
+                _ => None,
+            })
+        {
             reply["public_origin"] = Value::from(origin.clone());
             reply["endpoint"] = Value::from(format!("{origin}/mcp"));
         }
@@ -844,6 +1097,11 @@ impl RemoteAccessManager {
                 Some(CloudflaredState::Failed(reason)) => Some(reason),
                 _ => None,
             })
+            .or(match &ngrok_state {
+                Some(NgrokState::Failed(reason)) => Some(reason),
+                _ => None,
+            })
+            .or(push_relay_error.as_ref())
             .or(self.transport_error.as_ref())
         {
             reply["tsnet_detail"] = Value::from(detail.clone());

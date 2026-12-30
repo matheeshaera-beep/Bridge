@@ -31,6 +31,8 @@ $expectedCargo = @(
 'chrono-tz = { version = "=0.10.4", features = ["serde"] }','rrule = "=0.14.0"',
 'reqwest = { version = "=0.13.4", default-features = false, features = ["rustls-no-provider", "json", "stream"] }',
 'rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }',
+'tokio-rustls = { version = "=0.26.5", default-features = false, features = ["ring", "tls12"] }',
+'ngrok = { version = "=0.19.2", default-features = false, features = ["ring"] }',
 'webpki-roots = "=1.0.12"','zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }',
 'tar = "=0.4.46"','flate2 = "=1.1.10"','jni = "=0.22.4"','libc = "=0.2.189"',
 'hyper = { version = "=1.11.1", default-features = false, features = ["http1", "server"] }',

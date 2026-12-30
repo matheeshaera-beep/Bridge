@@ -79,6 +79,8 @@ import com.droidbridge.ui.product.mcp.REMOTE_ROUTE_MISMATCH
 import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_CLOUDFLARE
 import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_EXTERNAL
 import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_FAILED
+import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_NGROK
+import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_ON_DEMAND_PUSH
 import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_TAILSCALE_FUNNEL
 import com.droidbridge.ui.product.mcp.REMOTE_TRANSPORT_TAILSCALE_TAILNET
 import com.droidbridge.ui.product.mcp.RemoteClient
@@ -166,6 +168,16 @@ private data class TransportOption(
 
 private val transportOptions = listOf(
     TransportOption(
+        REMOTE_TRANSPORT_ON_DEMAND_PUSH,
+        R.string.remote_transport_push_relay,
+        R.string.remote_transport_push_relay_body,
+    ),
+    TransportOption(
+        REMOTE_TRANSPORT_NGROK,
+        R.string.remote_transport_ngrok,
+        R.string.remote_transport_ngrok_body,
+    ),
+    TransportOption(
         REMOTE_TRANSPORT_TAILSCALE_FUNNEL,
         R.string.remote_transport_funnel,
         R.string.remote_transport_funnel_body,
@@ -218,8 +230,10 @@ fun RemoteAccessRoute(
     val showConfigForm = settings != null && (!configured || editing)
     val activeTransport = selectedTransport ?: settings?.transport ?: REMOTE_TRANSPORT_TAILSCALE_FUNNEL
     val isCloudflare = activeTransport == REMOTE_TRANSPORT_CLOUDFLARE
-    val isTailscale = activeTransport != REMOTE_TRANSPORT_EXTERNAL && !isCloudflare
-    val tokenSaved = settings?.transport == REMOTE_TRANSPORT_CLOUDFLARE
+    val isPushRelay = activeTransport == REMOTE_TRANSPORT_ON_DEMAND_PUSH
+    val isNgrok = activeTransport == REMOTE_TRANSPORT_NGROK
+    val isTailscale = activeTransport == REMOTE_TRANSPORT_TAILSCALE_FUNNEL || activeTransport == REMOTE_TRANSPORT_TAILSCALE_TAILNET
+    val tokenSaved = settings?.transport == activeTransport && (isCloudflare || isPushRelay || isNgrok)
     val typedUrl = publicUrl ?: settings?.publicOrigin.orEmpty()
     val shownUrl = completedAddress(typedUrl, isCloudflare)
     val shownName = typedName ?: settings?.deviceName.orEmpty()
@@ -492,6 +506,28 @@ fun RemoteAccessRoute(
                             ) { Text(stringResource(R.string.action_paste_clipboard)) }
                             Text(stringResource(R.string.remote_cloudflare_step_domain), style = MaterialTheme.typography.bodyMedium)
                         }
+                        if (isPushRelay || isNgrok) {
+                            OutlinedTextField(
+                                value = tunnelToken,
+                                onValueChange = { tunnelToken = it.trim() },
+                                label = {
+                                    Text(
+                                        stringResource(
+                                            when {
+                                                isPushRelay && tokenSaved -> R.string.remote_push_relay_secret_saved
+                                                isPushRelay -> R.string.remote_push_relay_secret
+                                                tokenSaved -> R.string.remote_ngrok_token_saved
+                                                else -> R.string.remote_ngrok_token
+                                            },
+                                        ),
+                                    )
+                                },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                modifier = Modifier.fillMaxWidth().testTag("remote:token"),
+                            )
+                        }
                         if (isTailscale) {
                             OutlinedTextField(
                                 value = shownName,
@@ -517,8 +553,23 @@ fun RemoteAccessRoute(
                             OutlinedTextField(
                                 value = typedUrl,
                                 onValueChange = { publicUrl = it },
-                                label = { Text(stringResource(R.string.remote_public_url)) },
-                                placeholder = { Text(if (isCloudflare) "example.com" else "https://phone.example.com") },
+                                label = {
+                                    Text(
+                                        stringResource(
+                                            if (isNgrok) R.string.remote_ngrok_domain_optional else R.string.remote_public_url,
+                                        ),
+                                    )
+                                },
+                                placeholder = {
+                                    Text(
+                                        when {
+                                            isCloudflare -> "example.com"
+                                            isPushRelay -> "https://droidbridge-relay.you.workers.dev"
+                                            isNgrok -> "https://your-domain.ngrok-free.app"
+                                            else -> "https://phone.example.com"
+                                        },
+                                    )
+                                },
                                 supportingText = if (shownUrl == typedUrl) null else ({
                                     Text(
                                         stringResource(R.string.remote_public_url_completed, shownUrl),
@@ -530,7 +581,7 @@ fun RemoteAccessRoute(
                                 modifier = Modifier.fillMaxWidth().testTag("remote:url"),
                             )
                         }
-                        if (!isTailscale && !isCloudflare) {
+                        if (!isTailscale && !isCloudflare && !isPushRelay && !isNgrok) {
                             Text(
                                 stringResource(R.string.remote_external_target, settings?.tunnelTarget ?: "http://127.0.0.1:8765"),
                                 style = MaterialTheme.typography.bodySmall,
@@ -559,8 +610,17 @@ fun RemoteAccessRoute(
                                 modifier = Modifier.testTag("remote:error"),
                             )
                         }
-                        val canSave = !state.loading && (if (isTailscale) deviceNameValid else shownUrl.isNotBlank()) &&
-                            (!isCloudflare || CloudflareSetup.token(tunnelToken) != null || tokenSaved && tunnelToken.isBlank())
+                        val tokenReady = when {
+                            isCloudflare -> CloudflareSetup.token(tunnelToken) != null || (tokenSaved && tunnelToken.isBlank())
+                            isPushRelay || isNgrok -> tunnelToken.isNotBlank() || tokenSaved
+                            else -> true
+                        }
+                        val urlReady = when {
+                            isTailscale -> deviceNameValid
+                            isNgrok -> true
+                            else -> shownUrl.isNotBlank()
+                        }
+                        val canSave = !state.loading && urlReady && tokenReady
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
                                 onClick = {
@@ -568,7 +628,7 @@ fun RemoteAccessRoute(
                                         viewModel.configure(
                                             activeTransport,
                                             if (isTailscale) "" else shownUrl,
-                                            if (isCloudflare) tunnelToken else "",
+                                            if (isCloudflare || isPushRelay || isNgrok) tunnelToken else "",
                                             deviceName,
                                         ) { saved ->
                                             if (saved) {
@@ -1109,6 +1169,8 @@ private fun PairingCode(code: String?, remainingSec: Long, loading: Boolean, pai
 
 @StringRes
 private fun transportTitle(transport: String): Int = when (transport) {
+    REMOTE_TRANSPORT_ON_DEMAND_PUSH -> R.string.remote_transport_push_relay
+    REMOTE_TRANSPORT_NGROK -> R.string.remote_transport_ngrok
     REMOTE_TRANSPORT_TAILSCALE_FUNNEL -> R.string.remote_transport_funnel
     REMOTE_TRANSPORT_TAILSCALE_TAILNET -> R.string.remote_transport_tailnet
     REMOTE_TRANSPORT_CLOUDFLARE -> R.string.remote_transport_cloudflare

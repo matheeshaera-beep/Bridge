@@ -15,6 +15,8 @@ const val REMOTE_TRANSPORT_EXTERNAL = "external"
 const val REMOTE_TRANSPORT_TAILSCALE_FUNNEL = "tailscale_funnel"
 const val REMOTE_TRANSPORT_TAILSCALE_TAILNET = "tailscale_tailnet"
 const val REMOTE_TRANSPORT_CLOUDFLARE = "cloudflare"
+const val REMOTE_TRANSPORT_ON_DEMAND_PUSH = "on_demand_push"
+const val REMOTE_TRANSPORT_NGROK = "ngrok"
 /** The tunnel is up, but Cloudflare sends this address somewhere other than here. */
 const val REMOTE_ROUTE_MISMATCH = "route_mismatch"
 
@@ -25,6 +27,9 @@ data class RemoteSettings(
     val state: String,
     val transport: String = REMOTE_TRANSPORT_TAILSCALE_FUNNEL,
     val cloudflaredAvailable: Boolean = false,
+    val pushRelayAvailable: Boolean = false,
+    val pushRelayState: String? = null,
+    val ngrokAvailable: Boolean = false,
     val authUrl: String? = null,
     val enableUrl: String? = null,
     val tsnetDetail: String? = null,
@@ -71,6 +76,9 @@ object RemoteReplies {
                 state = value.text("state")!!,
                 transport = value.text("transport") ?: REMOTE_TRANSPORT_EXTERNAL,
                 cloudflaredAvailable = value.flag("cloudflared_available") ?: false,
+                pushRelayAvailable = value.flag("push_relay_available") ?: false,
+                pushRelayState = value.text("push_relay_state"),
+                ngrokAvailable = value.flag("ngrok_available") ?: false,
                 authUrl = value.text("auth_url"),
                 enableUrl = value.text("enable_url"),
                 tsnetDetail = value.text("tsnet_detail"),
