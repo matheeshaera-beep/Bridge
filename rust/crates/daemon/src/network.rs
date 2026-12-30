@@ -1303,9 +1303,14 @@ fn open_route_observer() -> Result<OwnedFd, DomainError> {
     let socket = unsafe { OwnedFd::from_raw_fd(descriptor) };
     let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     address.nl_family = libc::AF_NETLINK as u16;
-    // Android moves the default network by changing rules, after the routes are in place.
-    address.nl_groups =
-        RTMGRP_LINK | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE | RTMGRP_IPV4_RULE | RTMGRP_IPV6_RULE;
+    // Android moves the default network by changing rules, after the routes and addresses are in place.
+    address.nl_groups = RTMGRP_LINK
+        | RTMGRP_IPV4_IFADDR
+        | RTMGRP_IPV6_IFADDR
+        | RTMGRP_IPV4_ROUTE
+        | RTMGRP_IPV6_ROUTE
+        | RTMGRP_IPV4_RULE
+        | RTMGRP_IPV6_RULE;
     if unsafe {
         libc::bind(
             socket.as_raw_fd(),
@@ -1515,9 +1520,15 @@ impl DefaultInterfaceWatcher {
                             revents: 0,
                         },
                     ];
+                    let mut lost_rechecks: u8 = 0;
                     loop {
+                        let poll_timeout = if matches!(last_interface, Some(None)) && lost_rechecks < 3 {
+                            2_000
+                        } else {
+                            -1
+                        };
                         let ready = unsafe {
-                            libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, -1)
+                            libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, poll_timeout)
                         };
                         if ready < 0 {
                             if std::io::Error::last_os_error().kind()
@@ -1526,6 +1537,19 @@ impl DefaultInterfaceWatcher {
                                 continue;
                             }
                             break;
+                        }
+                        if ready == 0 {
+                            lost_rechecks = lost_rechecks.saturating_add(1);
+                            if let Ok(interface) = default_interface()
+                                && last_interface.as_ref() != Some(&interface)
+                            {
+                                if interface.is_some() {
+                                    lost_rechecks = 0;
+                                }
+                                last_interface = Some(interface.clone());
+                                on_change(interface);
+                            }
+                            continue;
                         }
                         if descriptors[1].revents != 0 {
                             let mut drain = [0u8; 64];
@@ -1543,6 +1567,7 @@ impl DefaultInterfaceWatcher {
                             if let Ok(interface) = default_interface()
                                 && (last_interface.as_ref() != Some(&interface) || wants_dns())
                             {
+                                lost_rechecks = 0;
                                 last_interface = Some(interface.clone());
                                 on_change(interface);
                             }
@@ -1578,6 +1603,7 @@ impl DefaultInterfaceWatcher {
                         if let Ok(interface) = default_interface()
                             && (last_interface.as_ref() != Some(&interface) || wants_dns())
                         {
+                            lost_rechecks = 0;
                             last_interface = Some(interface.clone());
                             on_change(interface);
                         }
@@ -1699,6 +1725,10 @@ impl NetworkDefaultEventSource for NativeNetworkDefaultEventSource {
 
 #[cfg(unix)]
 const RTMGRP_LINK: u32 = 0x1;
+#[cfg(unix)]
+const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+#[cfg(unix)]
+const RTMGRP_IPV6_IFADDR: u32 = 0x100;
 #[cfg(unix)]
 const RTMGRP_IPV4_ROUTE: u32 = 0x40;
 #[cfg(unix)]

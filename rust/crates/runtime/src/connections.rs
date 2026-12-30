@@ -855,6 +855,11 @@ impl<H: McpHost + Clone + 'static> State<H> {
             .settings_json(self.listener.is_some(), self.port());
         if !self.power_enabled && reply.get("error").is_none() {
             reply["state"] = Value::String("off".to_owned());
+        } else if self.network == DefaultNetwork::Lost
+            && reply.get("state").and_then(Value::as_str) == Some("failed")
+            && reply.get("tsnet_detail").is_none()
+        {
+            reply["tsnet_detail"] = Value::String("Waiting for network connection".to_owned());
         }
         reply
     }
@@ -873,6 +878,9 @@ impl<H: McpHost + Clone + 'static> State<H> {
             text("device_name"),
         ) {
             Ok(_) => {
+                if self.network == DefaultNetwork::Lost {
+                    self.network = DefaultNetwork::Unwatched;
+                }
                 self.switch(AgentConnection::Remote, true);
                 self.reconcile_remote(shared);
                 self.remote_settings()
@@ -897,6 +905,9 @@ impl<H: McpHost + Clone + 'static> State<H> {
     fn remote_set_enabled(&mut self, shared: &Arc<Mutex<Self>>, enabled: bool) -> Value {
         match self.remote.set_enabled(enabled) {
             Ok(_) => {
+                if enabled && self.network == DefaultNetwork::Lost {
+                    self.network = DefaultNetwork::Unwatched;
+                }
                 self.switch(AgentConnection::Remote, true);
                 self.reconcile_remote(shared);
                 self.remote_settings()
