@@ -131,33 +131,58 @@ pub(crate) fn run_shizuku_cancellable(
     let capability_key = shizuku_capability_key(execution);
     let owned_payload = payload.to_vec();
     let owned_descriptor = descriptor.map(|(role, fd)| (role.to_owned(), fd));
-    let worker = std::thread::spawn(move || match owned_descriptor {
-        Some((role, fd)) => crate::dispatch_android_execution_for_with_descriptor(
-            capability_key,
-            primitive,
-            &owned_payload,
-            &owned_execution,
-            Some((&role, fd)),
-        ),
-        None => crate::dispatch_android_execution_for(
-            capability_key,
-            primitive,
-            &owned_payload,
-            &owned_execution,
-        ),
+    let done = std::sync::Arc::new((
+        std::sync::Mutex::new(None::<Result<runtime::AndroidPrimitiveResult, DomainError>>),
+        std::sync::Condvar::new(),
+    ));
+    let worker_done = std::sync::Arc::clone(&done);
+    let worker = std::thread::spawn(move || {
+        let outcome = match owned_descriptor {
+            Some((role, fd)) => crate::dispatch_android_execution_for_with_descriptor(
+                capability_key,
+                primitive,
+                &owned_payload,
+                &owned_execution,
+                Some((&role, fd)),
+            ),
+            None => crate::dispatch_android_execution_for(
+                capability_key,
+                primitive,
+                &owned_payload,
+                &owned_execution,
+            ),
+        };
+        let (lock, cvar) = &*worker_done;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some(outcome);
+            cvar.notify_all();
+        }
     });
     let mut cancelled = false;
-    while !worker.is_finished() {
-        // Asked again until it is told of a run it found: this one may not have begun there yet.
+    let (lock, cvar) = &*done;
+    let result = loop {
         if !cancelled && claim.checkpoint().is_err() {
             cancelled = cancel_shell(execution)
                 .ok()
                 .and_then(|reply| serde_json::from_slice::<serde_json::Value>(&reply.payload).ok())
                 .is_some_and(|reply| reply["cancelled"] == true);
         }
-        std::thread::sleep(Duration::from_millis(SHELL_CANCEL_POLL_MS));
-    }
-    worker.join().unwrap_or_else(|_| {
+        let Ok(mut guard) = lock.lock() else {
+            break None;
+        };
+        if let Some(outcome) = guard.take() {
+            break Some(outcome);
+        }
+        let (mut guard, _) = match cvar.wait_timeout(guard, Duration::from_millis(SHELL_CANCEL_POLL_MS)) {
+            Ok(pair) => pair,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(outcome) = guard.take() {
+            break Some(outcome);
+        }
+    };
+    let _ = worker.join();
+    result.unwrap_or_else(|| {
         Err(DomainError::new(
             ErrorCode::InternalError,
             "the Shizuku process primitive did not report a settlement",
@@ -204,7 +229,7 @@ fn cancel_shell(
 }
 
 #[cfg(target_os = "android")]
-const SHELL_CANCEL_POLL_MS: u64 = 25;
+const SHELL_CANCEL_POLL_MS: u64 = 100;
 
 /// The App-identity commands this process runs. One claim per execution, so a cancel
 /// reaches the very run its guard polls and no second runner can appear for one execution.

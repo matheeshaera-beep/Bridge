@@ -70,6 +70,17 @@ internal class AgentConnections(private val native: AgentConnectionsPort = Nativ
     }
 
     fun call(operation: String, payload: JsonObject): String {
+        if (operation == "power_set_enabled") {
+            val reply = native.call(operation, payload.toString()) ?: return UNKNOWN
+            val enabled = payload["enabled"]?.jsonPrimitive?.booleanOrNull == true
+            synchronized(lock) {
+                if (enabled) {
+                    AgentConnection.entries.filter(native::isEnabled).forEach(::keep)
+                }
+                settle()
+            }
+            return reply
+        }
         val connection = AgentConnection.entries.firstOrNull { operation.startsWith(it.prefix) }
             // What concerns no single connection starts and stops none.
             ?: return native.call(operation, payload.toString()) ?: UNKNOWN

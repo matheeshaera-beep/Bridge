@@ -1,6 +1,7 @@
 package com.droidbridge.standalone.execution.android
 
 import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 
 /**
@@ -13,22 +14,29 @@ import kotlinx.coroutines.delay
 internal class VisualSceneActivity(
     private val clock: () -> Long = SystemClock::elapsedRealtime,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
+    private val onWatching: ((Boolean) -> Unit)? = null,
 ) {
     @Volatile private var lastChangeAt: Long? = null
+    private val activeWatchers = AtomicInteger(0)
 
     fun changed() {
         lastChangeAt = clock()
     }
 
     suspend fun awaitQuiet() {
-        val started = clock()
-        while (true) {
-            val last = lastChangeAt ?: return
-            val now = clock()
-            val quietFor = now - last
-            val waited = now - started
-            if (quietFor >= QUIET_MS || waited >= MAX_SETTLE_MS) return
-            sleep(minOf(QUIET_MS - quietFor, MAX_SETTLE_MS - waited))
+        if (activeWatchers.incrementAndGet() == 1) onWatching?.invoke(true)
+        try {
+            val started = clock()
+            while (true) {
+                val last = lastChangeAt ?: return
+                val now = clock()
+                val quietFor = now - last
+                val waited = now - started
+                if (quietFor >= QUIET_MS || waited >= MAX_SETTLE_MS) return
+                sleep(minOf(QUIET_MS - quietFor, MAX_SETTLE_MS - waited))
+            }
+        } finally {
+            if (activeWatchers.decrementAndGet() == 0) onWatching?.invoke(false)
         }
     }
 

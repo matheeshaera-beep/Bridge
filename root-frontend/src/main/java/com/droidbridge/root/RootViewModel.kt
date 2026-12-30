@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -31,19 +32,13 @@ class RootViewModel(
 
     val state: StateFlow<RootUiState> = combine(
         settings.theme,
-        connection.state,
+        connection.state.onEach { client ->
+            if (client is ClientState.Available || client is ClientState.Unavailable) refreshMaintenance()
+        },
         maintenance,
         connection.daemon,
     ) { theme, client, maintenance, daemon -> RootUiState(theme, client, maintenance, daemon) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), RootUiState())
-
-    init {
-        viewModelScope.launch {
-            connection.state.collect { client ->
-                if (client is ClientState.Available || client is ClientState.Unavailable) refreshMaintenance()
-            }
-        }
-    }
 
     fun recheck() = connection.recheck()
 

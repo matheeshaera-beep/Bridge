@@ -53,7 +53,11 @@ internal class VolumeStop(
             if (service != null) {
                 service.watchVolumeDown(true)
                 try {
-                    while (wanted() && accessibility() === service) delay(LOOK_MILLIS)
+                    while (accessibility() === service) {
+                        val remaining = until - SystemClock.elapsedRealtime()
+                        if (remaining <= 0L) break
+                        delay(remaining.coerceAtMost(MAX_WAIT_MILLIS))
+                    }
                 } finally {
                     service.watchVolumeDown(false)
                 }
@@ -63,7 +67,8 @@ internal class VolumeStop(
                 } catch (error: ErrnoException) {
                     Log.w("DroidBridge", "volume keys were not read", error)
                 }
-                delay(LOOK_MILLIS)
+                val remaining = until - SystemClock.elapsedRealtime()
+                if (remaining > 0L) delay(remaining.coerceAtMost(LOOK_MILLIS))
             }
         }
     }
@@ -75,8 +80,11 @@ internal class VolumeStop(
             events = OsConstants.POLLIN.toShort()
         }
         val byte = ByteArray(1)
-        while (wanted() && accessibility() == null) {
-            if (Os.poll(arrayOf(ready), LOOK_MILLIS.toInt()) == 0) continue
+        while (accessibility() == null) {
+            val remaining = until - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) break
+            val waitMs = remaining.coerceAtMost(MAX_WAIT_MILLIS).toInt()
+            if (Os.poll(arrayOf(ready), waitMs) == 0) continue
             if (Os.read(pipe.fileDescriptor, byte, 0, 1) != 1) return
             stop()
         }
@@ -89,5 +97,6 @@ internal class VolumeStop(
 
     private companion object {
         const val LOOK_MILLIS = 500L
+        const val MAX_WAIT_MILLIS = 2_000L
     }
 }

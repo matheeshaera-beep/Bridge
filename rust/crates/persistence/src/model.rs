@@ -306,32 +306,50 @@ impl TryFrom<&RuntimeState> for CanonicalState {
     type Error = domain::DomainError;
 
     fn try_from(value: &RuntimeState) -> Result<Self, Self::Error> {
+        use std::collections::{HashMap, HashSet};
+
+        let mut task_by_request: HashMap<&str, Option<&runtime::TaskRecord>> =
+            HashMap::with_capacity(value.tasks.len());
+        for task in &value.tasks {
+            if let Some(req_id) = task.request_id() {
+                task_by_request
+                    .entry(req_id.as_str())
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(task));
+            }
+        }
+        let mut sync_by_request: HashMap<&str, Option<&runtime::SynchronousExecutionRecord>> =
+            HashMap::with_capacity(value.synchronous_executions.len());
+        for execution in &value.synchronous_executions {
+            sync_by_request
+                .entry(execution.request_id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(execution));
+        }
+        let mut mutation_by_request: HashMap<&str, Option<&runtime::RetainedMutationRecord>> =
+            HashMap::with_capacity(value.retained_mutations.len());
+        for mutation in &value.retained_mutations {
+            mutation_by_request
+                .entry(mutation.request_id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(mutation));
+        }
+
+        let mut retained_ids: HashSet<&str> = HashSet::with_capacity(value.dedup.entries().len());
         let mut request_records = Vec::with_capacity(value.dedup.entries().len());
         for record in value.dedup.entries() {
-            let matching_tasks = value
-                .tasks
-                .iter()
-                .filter(|task| task.request_id() == Some(&record.request_id))
-                .collect::<Vec<_>>();
-            let matching_synchronous = value
-                .synchronous_executions
-                .iter()
-                .filter(|execution| execution.request_id == record.request_id)
-                .collect::<Vec<_>>();
-            let matching_mutations = value
-                .retained_mutations
-                .iter()
-                .filter(|mutation| mutation.request_id == record.request_id)
-                .collect::<Vec<_>>();
-            if [
-                matching_tasks.len(),
-                matching_synchronous.len(),
-                matching_mutations.len(),
-            ]
-            .iter()
-            .sum::<usize>()
-                > 1
-            {
+            let key = record.request_id.as_str();
+            retained_ids.insert(key);
+            let task_match = task_by_request.get(key);
+            let sync_match = sync_by_request.get(key);
+            let mutation_match = mutation_by_request.get(key);
+            let match_count = usize::from(task_match.is_some())
+                + usize::from(sync_match.is_some())
+                + usize::from(mutation_match.is_some());
+            let duplicate_within_family = matches!(task_match, Some(None))
+                || matches!(sync_match, Some(None))
+                || matches!(mutation_match, Some(None));
+            if match_count > 1 || duplicate_within_family {
                 return Err(invalid_store(
                     "request identity has multiple canonical results",
                 ));
@@ -340,26 +358,21 @@ impl TryFrom<&RuntimeState> for CanonicalState {
                 request_id: record.request_id.clone(),
                 payload_sha256: record.payload_sha256.clone(),
                 expires_at_ms: record.expires_at_ms,
-                task_id: matching_tasks.first().map(|task| task.task_id.clone()),
-                synchronous_execution: matching_synchronous
-                    .first()
-                    .map(|execution| StoredSynchronousExecution::from(*execution)),
-                mutation_result: matching_mutations
-                    .first()
+                task_id: task_match
+                    .and_then(|slot| *slot)
+                    .map(|task| task.task_id.clone()),
+                synchronous_execution: sync_match
+                    .and_then(|slot| *slot)
+                    .map(StoredSynchronousExecution::from),
+                mutation_result: mutation_match
+                    .and_then(|slot| *slot)
                     .map(|mutation| mutation.result.clone()),
             });
         }
-        let retained = |request_id: &RequestId| {
-            value
-                .dedup
-                .entries()
-                .iter()
-                .any(|record| &record.request_id == request_id)
-        };
         if value
             .synchronous_executions
             .iter()
-            .any(|execution| !retained(&execution.request_id))
+            .any(|execution| !retained_ids.contains(execution.request_id.as_str()))
         {
             return Err(invalid_store(
                 "synchronous execution has no retained request record",
@@ -368,7 +381,7 @@ impl TryFrom<&RuntimeState> for CanonicalState {
         if value
             .retained_mutations
             .iter()
-            .any(|mutation| !retained(&mutation.request_id))
+            .any(|mutation| !retained_ids.contains(mutation.request_id.as_str()))
         {
             return Err(invalid_store(
                 "retained mutation result has no retained request record",

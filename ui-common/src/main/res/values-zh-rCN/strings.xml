@@ -165,7 +165,10 @@
     <string name="home_all_ready">全部就绪</string>
     <string name="home_attention">需要处理</string>
     <string name="home_mcp">本地 MCP</string>
+    <string name="home_power_toggle_description">开启或关闭 DroidBridge</string>
     <string name="home_state_no_agent">未连接智能体</string>
+    <string name="home_state_off">已关闭</string>
+    <string name="home_state_off_detail">所有连接与后台任务已暂停</string>
     <string name="home_state_usable">可用</string>
     <string name="home_state_waiting">已开启，等待智能体</string>
     <string name="home_updates">更新与兼容性</string>
@@ -507,6 +510,15 @@
     <string name="remote_tailscale_open_admin">打开 Tailscale DNS 设置</string>
     <string name="remote_transport_cloudflare">Cloudflare 隧道</string>
     <string name="remote_transport_cloudflare_body">需要 Cloudflare 账号和自己的域名</string>
+    <string name="remote_transport_push_relay">推送唤醒（待机 0% 耗电）</string>
+    <string name="remote_transport_push_relay_body">空闲时以 0 mAh 休眠，通过 FCM 与免费 Cloudflare Worker 按需唤醒</string>
+    <string name="remote_push_relay_secret">中继密钥</string>
+    <string name="remote_push_relay_secret_saved">中继密钥（已保存，留空则保持不变）</string>
+    <string name="remote_transport_ngrok">ngrok（内置 Rust）</string>
+    <string name="remote_transport_ngrok_body">内置 Rust ngrok SDK，无需 Go 二进制文件或外部脚本</string>
+    <string name="remote_ngrok_token">ngrok 认证令牌</string>
+    <string name="remote_ngrok_token_saved">ngrok 认证令牌（已保存，留空则保持不变）</string>
+    <string name="remote_ngrok_domain_optional">固定域名（可选）</string>
     <string name="remote_cloudflare_subdomain">子域名</string>
     <string name="remote_cloudflare_domain">域名</string>
     <string name="remote_cloudflare_path">路径</string>

@@ -140,6 +140,8 @@ class DroidBridgeAccessibilityService : AccessibilityService() {
         )
         registered = true
         graph.accessibilityService = this
+        // Only subscribe to UI change events while actively waiting for a visual scene to settle.
+        watchSceneEvents(false)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -147,7 +149,19 @@ class DroidBridgeAccessibilityService : AccessibilityService() {
         graph().visualSceneActivity.changed()
     }
 
+    /** Subscribes to window/content change events only while observing a screen, for 0 idle Binder wakeups. */
+    @Synchronized
+    fun watchSceneEvents(watch: Boolean) {
+        val info = serviceInfo ?: return
+        val mask = if (watch) SCENE_EVENT_MASK else 0
+        if (info.eventTypes != mask) {
+            info.eventTypes = mask
+            serviceInfo = info
+        }
+    }
+
     /** Android hands the keys over only while this is asked for. */
+    @Synchronized
     fun watchVolumeDown(watch: Boolean) {
         val info = serviceInfo ?: return
         val flag = AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
@@ -222,6 +236,12 @@ class DroidBridgeAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
         )
+        const val SCENE_EVENT_MASK =
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+                AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
+                AccessibilityEvent.TYPE_VIEW_SCROLLED or
+                AccessibilityEvent.TYPE_VIEW_FOCUSED
     }
 }
 

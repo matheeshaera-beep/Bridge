@@ -71,18 +71,25 @@ internal object SecondScreenServer {
             exitProcess(if (host.release()) 0 else 1)
         }
         thread(name = "second-screen-watch") {
-            do {
-                Thread.sleep(WATCH_MS)
+            while (true) {
                 val open = host.reclaimIdle()
-                if (!open) frontend.release()
-            } while (open || SystemClock.elapsedRealtime() - usedAt < IDLE_MS)
+                if (!open) {
+                    frontend.release()
+                    val remaining = IDLE_MS - (SystemClock.elapsedRealtime() - usedAt)
+                    if (remaining <= 0L) break
+                    Thread.sleep(remaining)
+                    if (!host.reclaimIdle() && SystemClock.elapsedRealtime() - usedAt >= IDLE_MS) break
+                } else {
+                    Thread.sleep(WATCH_MS)
+                }
+            }
             exitProcess(0)
         }
         Looper.loop()
     }
 
     private fun serve(frontend: Frontend) {
-        val input = DataInputStream(FileInputStream(FileDescriptor.`in`))
+        val input = DataInputStream(FileInputStream(FileDescriptor.`in`).buffered())
         val output = DataOutputStream(FileOutputStream(FileDescriptor.out).buffered())
         while (true) {
             val size = try {
@@ -137,24 +144,35 @@ internal object SecondScreenServer {
         private val manager = ActivityManager::class.java.getMethod("getService").invoke(null)
         private val managerType = Class.forName("android.app.IActivityManager")
         private val providerType = Class.forName("android.content.IContentProvider")
+        private val asBinderMethod = providerType.getMethod("asBinder")
+        private val callMethod = providerType.getMethod(
+            "call", AttributionSource::class.java, String::class.java, String::class.java, String::class.java,
+            Bundle::class.java,
+        )
+        private val acquireMethod = managerType.getMethod(
+            "getContentProviderExternal", String::class.java, Int::class.javaPrimitiveType,
+            IBinder::class.java, String::class.java,
+        )
+        private val removeMethod = managerType.getMethod(
+            "removeContentProviderExternalAsUser", String::class.java, IBinder::class.java,
+            Int::class.javaPrimitiveType,
+        )
+        private val attribution = AttributionSource.Builder(Process.myUid()).build()
         private val token = Binder()
         private var held: Any? = null
 
         fun execute(request: String): JsonObject {
             val provider = synchronized(this) {
                 // Nobody is told that the App died, so it is asked.
-                held?.takeIf { (providerType.getMethod("asBinder").invoke(it) as IBinder).pingBinder() }
+                held?.takeIf { (asBinderMethod.invoke(it) as IBinder).pingBinder() }
                     ?: acquire().also { held = it }
             }
             val extras = Bundle().apply {
                 putBinder(SecondScreenWindowProvider.HOST, binder)
                 putLong(SecondScreenWindowProvider.SESSION, session)
             }
-            val answer = providerType.getMethod(
-                "call", AttributionSource::class.java, String::class.java, String::class.java, String::class.java,
-                Bundle::class.java,
-            ).invoke(
-                provider, AttributionSource.Builder(Process.myUid()).build(), authority,
+            val answer = callMethod.invoke(
+                provider, attribution, authority,
                 SecondScreenWindowProvider.METHOD, request, extras,
             ) as Bundle
             val facts = Json.parseToJsonElement(requireNotNull(answer.getString(SecondScreenWindowProvider.FACTS))).jsonObject
@@ -163,10 +181,7 @@ internal object SecondScreenServer {
         }
 
         private fun acquire(): Any {
-            val holder = managerType.getMethod(
-                "getContentProviderExternal", String::class.java, Int::class.javaPrimitiveType,
-                IBinder::class.java, String::class.java,
-            ).invoke(manager, authority, USER, token, LOG_TAG)
+            val holder = acquireMethod.invoke(manager, authority, USER, token, LOG_TAG)
             return checkNotNull(holder?.let { it.javaClass.getField("provider").get(it) }) { "$name is not installed" }
         }
 
@@ -175,10 +190,7 @@ internal object SecondScreenServer {
             if (held == null) return
             held = null
             runCatching {
-                managerType.getMethod(
-                    "removeContentProviderExternalAsUser", String::class.java, IBinder::class.java,
-                    Int::class.javaPrimitiveType,
-                ).invoke(manager, authority, token, USER)
+                removeMethod.invoke(manager, authority, token, USER)
             }.onFailure { Log.w(LOG_TAG, "the frontend was not released", it) }
         }
     }
@@ -189,5 +201,5 @@ internal object SecondScreenServer {
     private const val USER = 0
     private const val MAX_REQUEST_BYTES = 1_048_576
     private const val WATCH_MS = 15_000L
-    private const val IDLE_MS = 30 * 60 * 1_000L
+    private const val IDLE_MS = 2 * 60 * 1_000L
 }

@@ -167,7 +167,10 @@
     <string name="home_all_ready">すべて準備完了</string>
     <string name="home_attention">対応が必要</string>
     <string name="home_mcp">ローカル MCP</string>
+    <string name="home_power_toggle_description">DroidBridge のオン・オフを切り替え</string>
     <string name="home_state_no_agent">エージェント未接続</string>
+    <string name="home_state_off">オフ</string>
+    <string name="home_state_off_detail">すべての接続とバックグラウンド処理は一時停止中です</string>
     <string name="home_state_usable">使用できます</string>
     <string name="home_state_waiting">オン、接続待ち</string>
     <string name="home_updates">更新と互換性</string>
@@ -507,6 +510,15 @@
     <string name="remote_tailscale_open_admin">Tailscale の DNS 設定を開く</string>
     <string name="remote_transport_cloudflare">Cloudflare Tunnel</string>
     <string name="remote_transport_cloudflare_body">Cloudflare アカウントと独自ドメインが必要</string>
+    <string name="remote_transport_push_relay">Wake-on-Push（待機消費 0%）</string>
+    <string name="remote_transport_push_relay_body">待機時は 0 mAh でスリープし、FCM と無料の Cloudflare Worker でオンデマンド起動します</string>
+    <string name="remote_push_relay_secret">リレーシークレット</string>
+    <string name="remote_push_relay_secret_saved">リレーシークレット（保存済み・空欄で維持）</string>
+    <string name="remote_transport_ngrok">ngrok（内蔵 Rust）</string>
+    <string name="remote_transport_ngrok_body">Go バイナリや外部スクリプト不要の内蔵 Rust ngrok SDK</string>
+    <string name="remote_ngrok_token">ngrok 認証トークン</string>
+    <string name="remote_ngrok_token_saved">ngrok 認証トークン（保存済み・空欄で維持）</string>
+    <string name="remote_ngrok_domain_optional">固定ドメイン（任意）</string>
     <string name="remote_cloudflare_subdomain">サブドメイン</string>
     <string name="remote_cloudflare_domain">ドメイン</string>
     <string name="remote_cloudflare_path">パス</string>

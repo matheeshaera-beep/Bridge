@@ -25,6 +25,15 @@ internal object NativeAndroidExecutionDispatcher {
     @Volatile
     private var volumeStop: VolumeStop? = null
 
+    @Volatile
+    var notificationsWanted: Boolean = false
+        private set
+
+    @JvmStatic
+    fun setNotificationsWanted(wanted: Boolean) {
+        notificationsWanted = wanted
+    }
+
     fun install(value: AndroidExecutionRegistry) {
         check(registry.compareAndSet(null, value) || registry.get() === value)
     }

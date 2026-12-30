@@ -47,6 +47,8 @@ interface NotificationSink {
 interface PlatformBinding {
     void registerListener(NotificationSink sink) throws RemoteException;
 
+    void unregisterListener() throws RemoteException;
+
     void probeListener() throws RemoteException;
 
     List<StatusBarNotification> activeNotifications() throws RemoteException;
@@ -256,8 +258,19 @@ final class HelperOperations implements NotificationSink {
     }
 
     private synchronized JSONObject watch(boolean enabled) throws Exception {
-        if (enabled) ensureListening();
-        watching = enabled;
+        if (enabled) {
+            ensureListening();
+            watching = true;
+        } else {
+            watching = false;
+            if (listening) {
+                try {
+                    binding.unregisterListener();
+                } catch (RemoteException ignored) {}
+                listening = false;
+                notifications.clear();
+            }
+        }
         return completed();
     }
 

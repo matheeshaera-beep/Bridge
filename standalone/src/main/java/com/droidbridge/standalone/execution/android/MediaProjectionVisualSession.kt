@@ -185,7 +185,12 @@ private class MediaProjectionVisualSession private constructor(
         val current = display.snapshot()
         if (current != geometry) reconfigure(current)
         if (admitted != current) throw AndroidExecutionException("STALE_AUTHORITY")
-        val image = withTimeout(CAPTURE_TIMEOUT_MS) { awaitNextImage() }
+        val image = try {
+            virtualDisplay.surface = reader.surface
+            withTimeout(CAPTURE_TIMEOUT_MS) { awaitNextImage() }
+        } finally {
+            runCatching { virtualDisplay.surface = null }
+        }
         val bitmap = try {
             withContext(Dispatchers.Default) { image.toBitmap(current.width, current.height) }
         } finally {
@@ -229,7 +234,6 @@ private class MediaProjectionVisualSession private constructor(
         val replacement = newReader(snapshot)
         try {
             virtualDisplay.resize(snapshot.width, snapshot.height, snapshot.densityDpi)
-            virtualDisplay.surface = replacement.surface
         } catch (error: Exception) {
             replacement.close()
             throw ProjectionSessionFailure("CAPABILITY_UNAVAILABLE")
@@ -316,13 +320,14 @@ private class MediaProjectionVisualSession private constructor(
                 val activeReader = newReader(snapshot)
                 reader = activeReader
                 projection.registerCallback(callback, handler)
+                // Keep surface detached until capture() so SurfaceFlinger does not mirror frames at idle.
                 val virtualDisplay = projection.createVirtualDisplay(
                     "DroidBridgeCapture",
                     snapshot.width,
                     snapshot.height,
                     snapshot.densityDpi,
                     DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                    activeReader.surface,
+                    null,
                     null,
                     handler,
                 ) ?: throw AndroidExecutionException("CAPABILITY_UNAVAILABLE")

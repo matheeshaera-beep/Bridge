@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long a requested recycle waits before the main loop exits, so the settlement that
@@ -24,16 +24,24 @@ const SETTLE_WINDOW: Duration = Duration::from_secs(2);
 /// the exit, and the guards' lifetime pipes turn that into owner-lost cleanup.
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
 
-/// How often an instance whose cleanup is unresolved reads the guard proofs again.
-const WATCH_POLL: Duration = Duration::from_secs(1);
+/// Initial and maximum intervals for watching unresolved guard proofs.
+const WATCH_POLL_INITIAL: Duration = Duration::from_secs(1);
+const WATCH_POLL_MAX: Duration = Duration::from_secs(30);
 
-/// This daemon's decision to replace itself. An execution whose cleanup it cannot prove leaves
-/// the instance unable to admit work again, so it exits and the supervisor starts a fresh one,
-/// whose startup recovery reads the guard proofs the exit let settle.
+/// This daemon's decision to replace itself, plus event-driven wakeups for the daemon main loop.
+/// An execution whose cleanup it cannot prove leaves the instance unable to admit work again,
+/// so it exits and the supervisor starts a fresh one, whose startup recovery reads the guard
+/// proofs the exit let settle.
 #[derive(Default)]
 pub(crate) struct Recycle {
-    state: Mutex<State>,
+    state: Mutex<RecycleInner>,
     wake: Condvar,
+}
+
+#[derive(Default)]
+struct RecycleInner {
+    phase: State,
+    wake_generation: u64,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -47,30 +55,72 @@ enum State {
 impl Recycle {
     pub(crate) fn request(self: &Arc<Self>) {
         {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if *state != State::Serving {
+            let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.phase != State::Serving {
                 return;
             }
-            *state = State::Settling;
+            inner.phase = State::Settling;
         }
         let recycle = Arc::clone(self);
         thread::spawn(move || {
             thread::sleep(SETTLE_WINDOW);
-            *recycle.state.lock().unwrap_or_else(PoisonError::into_inner) = State::Due;
+            {
+                let mut inner = recycle.state.lock().unwrap_or_else(PoisonError::into_inner);
+                inner.phase = State::Due;
+                inner.wake_generation = inner.wake_generation.wrapping_add(1);
+            }
             recycle.wake.notify_all();
         });
     }
 
+    /// Wakes the daemon main loop immediately for an event (helper exit, module change, power toggle).
+    pub(crate) fn wake(&self) {
+        let mut inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.wake_generation = inner.wake_generation.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn wake_generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wake_generation
+    }
+
     pub(crate) fn due(&self) -> bool {
-        *self.state.lock().unwrap_or_else(PoisonError::into_inner) == State::Due
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .phase
+            == State::Due
     }
 
     /// Sleeps at most [duration], returning early once a requested recycle is due.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn sleep(&self, duration: Duration) {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = self
             .wake
-            .wait_timeout_while(state, duration, |state| *state != State::Due);
+            .wait_timeout_while(inner, duration, |inner| inner.phase != State::Due);
+    }
+
+    /// Waits with zero periodic wakeups until `deadline` (or indefinitely if `None`), returning
+    /// early if `wake()` or `request()` fired since `seen_generation`.
+    pub(crate) fn wait_until(&self, deadline: Option<Instant>, seen_generation: u64) {
+        let inner = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let should_wait =
+            |inner: &mut RecycleInner| inner.phase != State::Due && inner.wake_generation == seen_generation;
+        match deadline {
+            None => {
+                drop(self.wake.wait_while(inner, should_wait));
+            }
+            Some(at) => {
+                let remaining = at.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    let _ = self.wake.wait_timeout_while(inner, remaining, should_wait);
+                }
+            }
+        }
     }
 
     /// Bounds the orderly shutdown that follows: the process exits once it is done or, with
@@ -129,6 +179,7 @@ impl CleanupWatch {
         }
         let watch = self.clone();
         thread::spawn(move || {
+            let mut delay = WATCH_POLL_INITIAL;
             loop {
                 let plan = watch.fresh_plan();
                 if plan
@@ -144,7 +195,8 @@ impl CleanupWatch {
                 let _ = watch
                     .capabilities
                     .withdraw_readiness_as(reason(plan.as_ref()));
-                thread::sleep(WATCH_POLL);
+                thread::sleep(delay);
+                delay = (delay * 2).min(WATCH_POLL_MAX);
             }
         });
         Ok(())

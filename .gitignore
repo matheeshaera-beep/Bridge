@@ -34,4 +34,7 @@ captures/
 # Secrets never belong in the tree; keep them outside the repository
 secrets/
 *.secret
+google-services.json
+relay/node_modules/
+relay/.wrangler/
 __pycache__/

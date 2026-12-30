@@ -1037,6 +1037,28 @@ pub(crate) fn publish_task_activity(
 }
 
 #[cfg(target_os = "android")]
+pub(crate) fn publish_notifications_wanted(wanted: bool) {
+    let Some(dispatcher) = ANDROID_EXECUTION_DISPATCHER.get() else {
+        return;
+    };
+    let Ok(vm) = JavaVM::singleton() else {
+        return;
+    };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        env.call_static_method(
+            &**dispatcher,
+            jni_str!("setNotificationsWanted"),
+            jni_sig!("(Z)V"),
+            &[JValue::Bool(wanted)],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn publish_notifications_wanted(_wanted: bool) {}
+
+#[cfg(target_os = "android")]
 pub(crate) fn show_main_screen_notice(
     notice: Option<&runtime::MainScreenNotice>,
 ) -> Result<(), DomainError> {

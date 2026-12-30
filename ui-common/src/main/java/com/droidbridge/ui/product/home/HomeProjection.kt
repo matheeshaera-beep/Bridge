@@ -30,7 +30,7 @@ data class AgentConnections(val remote: ConnectionUse, val tunnel: ConnectionUse
 
 /** What the title of Home's status card says about the phone as a whole. */
 enum class HomeStatus {
-    Unavailable, Starting, NeedsAttention, Checking, Usable, WaitingForAgent, Connecting, NoAgentConnected
+    Unavailable, Starting, Paused, NeedsAttention, Checking, Usable, WaitingForAgent, Connecting, NoAgentConnected
 }
 
 /** The `ui.product.v1` Home update slot; UpdateManager owns `newer_version_available`. */
@@ -48,14 +48,22 @@ object HomeProjection {
 
     /**
      * The first line that holds is the title, so it never says better than a row below it: first
-     * whether the Runtime runs, then whatever needs the user or is still being determined, then the
-     * connection that got furthest. [attention] counts the steps on this phone that wait for the user.
+     * whether the Runtime runs, then whether everything is switched off, then whatever needs the
+     * user or is still being determined, then the connection that got furthest. [attention] counts
+     * the steps on this phone that wait for the user.
      */
-    fun status(client: ClientState, agents: AgentConnections, attention: Int, checking: Boolean): HomeStatus {
+    fun status(
+        client: ClientState,
+        agents: AgentConnections,
+        attention: Int,
+        checking: Boolean,
+        powerEnabled: Boolean = true,
+    ): HomeStatus {
         val readiness = (client as? ClientState.Available)?.snapshot?.readiness
         return when {
             client is ClientState.Unavailable || readiness == RuntimeReadiness.Unavailable -> HomeStatus.Unavailable
             readiness != RuntimeReadiness.Ready -> HomeStatus.Starting
+            !powerEnabled -> HomeStatus.Paused
             attention > 0 || ConnectionUse.Blocked in agents -> HomeStatus.NeedsAttention
             checking -> HomeStatus.Checking
             ConnectionUse.InUse in agents -> HomeStatus.Usable

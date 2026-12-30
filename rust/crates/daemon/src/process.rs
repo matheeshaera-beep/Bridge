@@ -7,7 +7,7 @@ use crate::{
     frontend::{self, Handler, error_payload},
     magisk_host::{HostSubmitter, MagiskHost, VERSION_CODE, fixed_property, observe_module},
     recycle::Recycle,
-    unix_transport::connect_abstract,
+    unix_transport::{bind_abstract, connect_abstract},
     volume_stop::VOLUME_STOP,
 };
 use contract::{ErrorCode, RuntimeHost, UuidV4};
@@ -19,6 +19,7 @@ use persistence::{
 use runtime::{AgentConnections, ConnectionsConfig};
 use serde_json::{Value, json};
 use std::{
+    ffi::CString,
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -31,12 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The main loop's period: how soon a newly opened frontend is connected.
-const TICK: Duration = Duration::from_secs(1);
-/// How often the host's facts (helper, module, quarantine) are observed again.
-const REFRESH_EVERY: Duration = Duration::from_secs(5);
 /// The waits before another activation attempt after a failed one.
-const ACTIVATION_DELAYS_SECONDS: [u64; 6] = [1, 2, 4, 8, 16, 30];
+const ACTIVATION_DELAYS_SECONDS: [u64; 9] = [1, 2, 4, 8, 16, 30, 60, 120, 300];
 /// How long a cleared stranded execution waits for an instance that still holds the live lock.
 const STRANDED_CLEAR_WAIT: Duration = Duration::from_secs(20);
 const LIVE_LOCK_RELEASE_WAIT: Duration = Duration::from_secs(5);
@@ -76,7 +73,6 @@ struct HostSlot {
     failure: Option<DomainError>,
     failures: usize,
     retry_at: Instant,
-    refreshed_at: Instant,
 }
 
 impl Daemon {
@@ -143,7 +139,6 @@ impl Daemon {
                 failure: None,
                 failures: 0,
                 retry_at: Instant::now(),
-                refreshed_at: Instant::now(),
             }),
             frontend_connected: AtomicBool::new(false),
         })
@@ -162,8 +157,44 @@ impl Daemon {
                 Err(error) => eprintln!("droidbridged: not stopped: {}", error.reason),
             }
         });
+        // Passive frontend socket listener: 0 wakeups at idle, <0.5 ms connect when app opens.
+        self.spawn_frontend_listener();
+        // One-shot outbound connect in case the frontend was already open before a live update.
+        self.connect_frontend();
+        // On-demand NETLINK_ROUTE watcher: only opens the netlink multicast socket while a
+        // built-in tunnel or remote access is enabled, yielding 0 idle kernel wakeups otherwise.
+        let net_watcher = {
+            let daemon_dns = Arc::downgrade(&self);
+            let daemon_change = Arc::downgrade(&self);
+            Arc::new(crate::network::DefaultInterfaceWatcher::spawn(
+                move || {
+                    daemon_dns
+                        .upgrade()
+                        .is_some_and(|daemon| daemon.connections.wants_dns_updates())
+                },
+                move |interface| {
+                    let Some(daemon) = daemon_change.upgrade() else {
+                        return;
+                    };
+                    if daemon.connections.wants_dns_updates() {
+                        daemon.connections.update_dns(read_android_dns_servers());
+                    }
+                    daemon.connections.default_network(interface);
+                },
+            ))
+        };
+        {
+            let watcher = Arc::clone(&net_watcher);
+            self.connections
+                .on_network_watch_changed(move |enabled| watcher.set_enabled(enabled));
+        }
+        // Event-driven inotify watcher on module & staged update paths: 0 wakeups at idle.
+        spawn_module_watcher(&self.module_root, Arc::clone(&self.recycle));
+
         loop {
-            if self.update_ready(&mut staged) {
+            let wake_gen = self.recycle.wake_generation();
+            let staged_deadline = self.update_ready(&mut staged);
+            if staged_deadline.is_some_and(|at| Instant::now() >= at) {
                 self.end_host(0);
                 return Ok(());
             }
@@ -174,9 +205,12 @@ impl Daemon {
                     "execution cleanup is unverified; the supervisor restarts the daemon",
                 ));
             }
-            self.maintain_host();
-            self.connect_frontend();
-            self.recycle.sleep(TICK);
+            let host_deadline = self.maintain_host();
+            let next_wake = match (staged_deadline, host_deadline) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            self.recycle.wait_until(next_wake, wake_gen);
         }
     }
 
@@ -189,57 +223,57 @@ impl Daemon {
         }
     }
 
-    fn update_ready(&self, seen: &mut Option<(StagedIdentity, Instant)>) -> bool {
+    /// Returns the instant at which a staged module becomes quiet enough to hand over, or `None`
+    /// when no staged update is present.
+    fn update_ready(&self, seen: &mut Option<(StagedIdentity, Instant)>) -> Option<Instant> {
         let Some(identity) = self.staged.as_ref().and_then(StagedModule::identity) else {
             *seen = None;
-            return false;
+            return None;
         };
         match seen {
-            Some((known, since)) if *known == identity => {
-                since.elapsed() >= persistence::STAGED_QUIET
-            }
+            Some((known, since)) if *known == identity => Some(*since + persistence::STAGED_QUIET),
             _ => {
-                *seen = Some((identity, Instant::now()));
-                false
+                let now = Instant::now();
+                *seen = Some((identity, now));
+                Some(now + persistence::STAGED_QUIET)
             }
         }
     }
 
-    /// Activates the host when its retry is due and observes an active host's facts.
-    fn maintain_host(&self) {
+    /// Activates the host when its retry is due and refreshes runtime facts on demand.
+    /// Returns the next deadline requiring a wakeup, or `None` when healthy and idle.
+    fn maintain_host(&self) -> Option<Instant> {
         let mut slot = self.slot();
         let now = Instant::now();
         if slot.host.is_none() {
             if now >= slot.retry_at {
                 self.activate(&mut slot);
             }
-            return;
-        }
-        if now.duration_since(slot.refreshed_at) < REFRESH_EVERY {
-            return;
-        }
-        slot.refreshed_at = now;
-        self.connections.update_dns(read_android_dns_servers());
-        if let Ok(interface) = crate::network::default_interface() {
-            self.connections.default_network(interface);
+            if slot.host.is_none() {
+                return Some(slot.retry_at);
+            }
         }
         let observed = observe_module(&self.module_root, &self.identity);
         let module_ready = observed
             .as_ref()
             .is_ok_and(|observation| observation.readiness(&self.identity, VERSION_CODE).is_ok());
         slot.observation = observed.ok();
-        if let Some(host) = slot.host.as_mut()
-            && let Err(error) =
+        if let Some(host) = slot.host.as_mut() {
+            if let Err(error) =
                 host.refresh_runtime_facts(&self.module_root, self.sdk_int, module_ready)
-        {
-            eprintln!(
-                "droidbridged: runtime fact refresh failed: {:?} {}",
-                error.code, error.reason
-            );
+            {
+                eprintln!(
+                    "droidbridged: runtime fact refresh failed: {:?} {}",
+                    error.code, error.reason
+                );
+            }
+            return host.next_refresh_deadline();
         }
+        None
     }
 
     fn activate(&self, slot: &mut HostSlot) {
+        let power_enabled = self.connections.is_power_enabled();
         let activated = (|| {
             let observation = observe_module(&self.module_root, &self.identity)?;
             slot.observation = Some(observation.clone());
@@ -254,23 +288,26 @@ impl Daemon {
                     "the canonical store belongs to another host",
                 ));
             }
-            MagiskHost::activate(
-                Arc::clone(&self.store),
-                &self.identity,
-                &self.module_root,
-                &self.base,
-                self.sdk_int,
+            MagiskHost::activate(crate::magisk_host::MagiskActivation {
+                store: Arc::clone(&self.store),
+                identity: &self.identity,
+                module_root: &self.module_root,
+                canonical_base: &self.base,
+                sdk_int: self.sdk_int,
                 owner,
-                Arc::clone(&self.recycle),
-            )
+                recycle: Arc::clone(&self.recycle),
+                power_enabled,
+            })
         })();
         match activated {
-            Ok(host) => {
+            Ok(mut host) => {
+                if !power_enabled {
+                    host.suspend_for_power_off();
+                }
                 self.connections.attach(Some(host.submitter()));
                 slot.host = Some(host);
                 slot.failure = None;
                 slot.failures = 0;
-                slot.refreshed_at = Instant::now();
                 StagedModule::prove(&self.base);
             }
             Err(error) => {
@@ -287,7 +324,39 @@ impl Daemon {
         }
     }
 
-    /// Connects a frontend that is listening, unless one is already served.
+    /// Passively listens on the daemon's abstract socket so the frontend connects immediately on
+    /// demand with zero polling wakeups while the app is closed.
+    fn spawn_frontend_listener(self: &Arc<Self>) {
+        let Ok(listener) = bind_abstract(self.identity.daemon_socket_name) else {
+            return;
+        };
+        let daemon = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("droidbridge-frontend-listen".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let daemon = Arc::clone(&daemon);
+                    daemon.frontend_connected.store(true, Ordering::Release);
+                    let _ = thread::Builder::new()
+                        .name("droidbridge-frontend-serve".to_owned())
+                        .spawn(move || {
+                            let handler: Handler = {
+                                let daemon = Arc::clone(&daemon);
+                                Arc::new(move |operation, payload| daemon.handle(operation, payload))
+                            };
+                            if let Err(error) = frontend::serve(stream, &daemon.identity, handler) {
+                                eprintln!(
+                                    "droidbridged: frontend connection ended: {:?} {}",
+                                    error.code, error.reason
+                                );
+                            }
+                            daemon.frontend_connected.store(false, Ordering::Release);
+                        });
+                }
+            });
+    }
+
+    /// Connects a frontend that is already listening (e.g. across a live module handover).
     fn connect_frontend(self: &Arc<Self>) {
         if self.frontend_connected.load(Ordering::Acquire) {
             return;
@@ -321,6 +390,11 @@ impl Daemon {
             {
                 return error_payload(&error);
             }
+            if operation == runtime::POWER_SET_ENABLED
+                && let Some(enabled) = answered.get("enabled").and_then(Value::as_bool)
+            {
+                self.apply_power_state(enabled);
+            }
             return answered;
         }
         let flag = |name: &str| payload.get(name).and_then(Value::as_bool);
@@ -352,6 +426,21 @@ impl Daemon {
         answered.unwrap_or_else(|error| error_payload(&error))
     }
 
+    /// Suspends or resumes host helpers and invokes an optional root-owned external power hook
+    /// (`/data/adb/droidbridge/on-power.sh <on|off>`) so external tunnels (e.g. ngrok) stop/start
+    /// alongside DroidBridge's Home toggle.
+    fn apply_power_state(&self, enabled: bool) {
+        if let Some(host) = self.slot().host.as_mut() {
+            if enabled {
+                host.resume_from_power_off();
+            } else {
+                host.suspend_for_power_off();
+            }
+        }
+        self.recycle.wake();
+        run_power_hook_async(enabled);
+    }
+
     fn stop_main_screen_agent(&self) -> Result<(), DomainError> {
         self.slot()
             .host
@@ -367,6 +456,7 @@ impl Daemon {
             "version_name": env!("CARGO_PKG_VERSION"),
             "version_code": VERSION_CODE,
             "started": slot.host.is_some(),
+            "power_enabled": self.connections.is_power_enabled(),
             "updating": self.staged.as_ref().is_some_and(|staged| staged.identity().is_some()),
         });
         if let Some(host) = &slot.host {
@@ -668,6 +758,147 @@ fn read_android_dns_servers() -> Vec<String> {
     servers
 }
 
+/// Watches the module directory and Magisk's staged-update parent directory via `inotify` so
+/// disable/remove flags and module updates wake the daemon main loop immediately with 0 idle polls
+/// and zero wakeups from unrelated Magisk modules or runtime sockets.
+fn spawn_module_watcher(module_root: &Path, recycle: Arc<Recycle>) {
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return;
+    }
+    let mask = libc::IN_CREATE
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
+        | libc::IN_MOVED_TO
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    let mut add_watch = |path: &Path| -> Option<i32> {
+        let c_path = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+        let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), mask) };
+        (wd >= 0).then_some(wd)
+    };
+    let module_wd = add_watch(module_root);
+    let parent_wd = module_root.parent().and_then(&mut add_watch);
+    let update_dir = Path::new("/data/adb/modules_update");
+    let update_parent_wd = add_watch(update_dir);
+    let update_self_wd = module_root
+        .file_name()
+        .and_then(|name| add_watch(&update_dir.join(name)));
+    if module_wd.is_none()
+        && parent_wd.is_none()
+        && update_parent_wd.is_none()
+        && update_self_wd.is_none()
+    {
+        unsafe { libc::close(fd) };
+        return;
+    }
+    let watches = ModuleWatches {
+        module_wd,
+        parent_wd,
+        update_parent_wd,
+        update_self_wd,
+    };
+    let _ = thread::Builder::new()
+        .name("droidbridge-module-watch".to_owned())
+        .spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                let n = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if n > 0 {
+                    if inotify_batch_relevant(&buffer[..n as usize], &watches) {
+                        recycle.wake();
+                    }
+                } else if n < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                } else {
+                    break;
+                }
+            }
+            unsafe { libc::close(fd) };
+        });
+}
+
+struct ModuleWatches {
+    module_wd: Option<i32>,
+    parent_wd: Option<i32>,
+    update_parent_wd: Option<i32>,
+    update_self_wd: Option<i32>,
+}
+
+fn inotify_batch_relevant(bytes: &[u8], watches: &ModuleWatches) -> bool {
+    let header_len = std::mem::size_of::<libc::inotify_event>();
+    let mut offset = 0usize;
+    while offset + header_len <= bytes.len() {
+        let event = unsafe {
+            std::ptr::read_unaligned(bytes[offset..].as_ptr().cast::<libc::inotify_event>())
+        };
+        let name_len = event.len as usize;
+        let next = offset.saturating_add(header_len).saturating_add(name_len);
+        if next > bytes.len() {
+            return true;
+        }
+        let name_bytes = &bytes[offset + header_len..next];
+        let name_end = name_bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(name_bytes.len());
+        let name = std::str::from_utf8(&name_bytes[..name_end]).ok();
+        if inotify_event_relevant(event.wd, event.mask, name, watches) {
+            return true;
+        }
+        offset = next;
+    }
+    false
+}
+
+fn inotify_event_relevant(wd: i32, mask: u32, name: Option<&str>, watches: &ModuleWatches) -> bool {
+    if mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0 {
+        return true;
+    }
+    if watches.module_wd == Some(wd) {
+        return matches!(
+            name,
+            Some("disable" | "remove" | "update" | "module.prop") | None
+        );
+    }
+    if watches.parent_wd == Some(wd) || watches.update_parent_wd == Some(wd) {
+        return matches!(name, Some("droidbridge" | "droidbridge_debug"));
+    }
+    watches.update_self_wd == Some(wd)
+}
+
+/// Runs `/data/adb/droidbridge/on-power.sh <on|off>` asynchronously if installed and safely owned
+/// by root (`uid == 0`, not group- or world-writable). This lets users wire external tunnels such
+/// as `ngrok-ctl.sh` directly to the Home master power toggle.
+fn run_power_hook_async(enabled: bool) {
+    use std::os::unix::fs::MetadataExt;
+    const POWER_HOOK: &str = "/data/adb/droidbridge/on-power.sh";
+    let path = Path::new(POWER_HOOK);
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() || meta.uid() != 0 || (meta.mode() & 0o022) != 0 {
+        return;
+    }
+    let arg = if enabled { "on" } else { "off" };
+    let _ = thread::Builder::new()
+        .name("droidbridge-power-hook".to_owned())
+        .spawn(move || {
+            let _ = std::process::Command::new("/system/bin/sh")
+                .arg(POWER_HOOK)
+                .arg(arg)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+}
+
 const fn io_error(reason: &'static str) -> DomainError {
     DomainError::new(ErrorCode::IoError, reason)
 }
@@ -680,4 +911,31 @@ pub(crate) const fn build_identity() -> ModuleIdentity {
 #[cfg(not(feature = "debug-module"))]
 pub(crate) const fn build_identity() -> ModuleIdentity {
     ModuleIdentity::stable()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ModuleWatches, inotify_event_relevant};
+
+    #[test]
+    fn inotify_filter_ignores_unrelated_files_and_modules() {
+        let watches = ModuleWatches {
+            module_wd: Some(1),
+            parent_wd: Some(2),
+            update_parent_wd: Some(3),
+            update_self_wd: Some(4),
+        };
+        assert!(inotify_event_relevant(1, libc::IN_CREATE, Some("disable"), &watches));
+        assert!(inotify_event_relevant(1, libc::IN_DELETE, Some("remove"), &watches));
+        assert!(inotify_event_relevant(1, libc::IN_CLOSE_WRITE, Some("module.prop"), &watches));
+        assert!(!inotify_event_relevant(1, libc::IN_CREATE, Some("run"), &watches));
+        assert!(!inotify_event_relevant(1, libc::IN_CLOSE_WRITE, Some("other.txt"), &watches));
+
+        assert!(inotify_event_relevant(2, libc::IN_CREATE, Some("droidbridge_debug"), &watches));
+        assert!(!inotify_event_relevant(2, libc::IN_CREATE, Some("zygisk_other"), &watches));
+        assert!(!inotify_event_relevant(3, libc::IN_CREATE, Some("unrelated_mod"), &watches));
+        assert!(inotify_event_relevant(3, libc::IN_CREATE, Some("droidbridge"), &watches));
+        assert!(inotify_event_relevant(4, libc::IN_CLOSE_WRITE, Some("module.prop"), &watches));
+        assert!(inotify_event_relevant(99, libc::IN_Q_OVERFLOW, None, &watches));
+    }
 }

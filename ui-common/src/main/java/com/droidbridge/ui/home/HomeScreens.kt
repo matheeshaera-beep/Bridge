@@ -65,6 +65,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -78,6 +80,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.Lifecycle
@@ -129,6 +133,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 
 /**
@@ -136,6 +141,8 @@ import kotlinx.serialization.json.contentOrNull
  * A fact whose last read failed keeps its value beside the flag that says so.
  */
 data class HomeUiState(
+    val powerEnabled: Boolean = true,
+    val togglingPower: Boolean = false,
     val mcp: McpSettingsView? = null,
     val mcpFailed: Boolean = false,
     val tunnel: TunnelSettingsView? = null,
@@ -158,7 +165,7 @@ data class HomeUiState(
 
     /** Whether any connection is switched on, as last read. */
     val connectionEnabled: Boolean
-        get() = tunnel?.enabled == true || remote?.enabled == true || mcp?.enabled == true
+        get() = powerEnabled && (tunnel?.enabled == true || remote?.enabled == true || mcp?.enabled == true)
 }
 
 /**
@@ -198,18 +205,40 @@ class HomeViewModel(
         mutableState.update { it.copy(feed = read.feed, feedFailed = read.failed) }
     }
 
+    /** Switches all connections, automations and background helpers on or off without erasing settings. */
+    fun setPowerEnabled(enabled: Boolean) {
+        val previous = mutableState.value.powerEnabled
+        mutableState.update { it.copy(powerEnabled = enabled, togglingPower = true) }
+        viewModelScope.launch {
+            requests.withLock {
+                val reply = answer { client.setPowerEnabled(enabled) }
+                val committed = reply?.let(::parsePowerEnabled)
+                mutableState.update {
+                    it.copy(
+                        powerEnabled = committed ?: previous,
+                        togglingPower = false,
+                    )
+                }
+                read()
+            }
+        }
+    }
+
     private suspend fun read() = coroutineScope {
+        val power = async { answer { client.powerState() }?.let(::parsePowerEnabled) }
         val mcp = async { answer { client.mcpSettings() }?.let(McpSettingsReplies::settings) }
         val tunnel = async { answer { client.tunnelSettings() }?.let(TunnelSettingsReplies::settings) }
         val remote = async { answer { client.remoteSettings() }?.let(RemoteReplies::parse)?.first }
         // The App answers a store it could not read with a negative count.
         val stranded = async { answer { client.strandedExecutions() }?.takeIf { it >= 0 } }
+        val powerEnabled = power.await()
         val mcpSettings = mcp.await()
         val tunnelSettings = tunnel.await()
         val remoteSettings = remote.await()
         val strandedExecutions = stranded.await()
         mutableState.update { current ->
             current.copy(
+                powerEnabled = powerEnabled ?: current.powerEnabled,
                 mcp = mcpSettings ?: current.mcp,
                 mcpFailed = mcpSettings == null,
                 tunnel = tunnelSettings ?: current.tunnel,
@@ -234,6 +263,12 @@ class HomeViewModel(
             }
         }
     }
+}
+
+internal fun parsePowerEnabled(reply: String): Boolean? {
+    val facts = runCatching { Json.parseToJsonElement(reply) as? JsonObject }.getOrNull() ?: return null
+    if ("error" in facts) return null
+    return (facts["enabled"] as? JsonPrimitive)?.booleanOrNull
 }
 
 /** Null only for a reply that says what was cleared; [reply] is null when none arrived. */
@@ -339,8 +374,8 @@ fun HomeRoute(
                 RouteContent.Empty, RouteContent.Content ->
                     HomeContent(
                         state, clientState, attention, remaining, checking, onCapabilityAction,
-                        newerVersionAvailable, open, viewModel::clearStrandedExecutions,
-                        { viewModel.refresh() }, openRow,
+                        newerVersionAvailable, open, viewModel::setPowerEnabled,
+                        viewModel::clearStrandedExecutions, { viewModel.refresh() }, openRow,
                     )
             }
         }
@@ -357,6 +392,7 @@ private fun HomeContent(
     onCapabilityAction: (CapabilityRow) -> Unit,
     newerVersionAvailable: Boolean?,
     open: (HomeDestination) -> Unit,
+    onPowerToggle: (Boolean) -> Unit,
     clearStranded: () -> Unit,
     refreshStranded: () -> Unit,
     openRow: (NavKey) -> Unit,
@@ -370,7 +406,14 @@ private fun HomeContent(
         contentPadding = PaddingValues(16.dp),
     ) {
         item(key = "status") {
-            StatusCard(clientState, HomeProjection.status(clientState, agents, attention.size, checking), open) {
+            StatusCard(
+                clientState = clientState,
+                homeStatus = HomeProjection.status(clientState, agents, attention.size, checking, state.powerEnabled),
+                powerEnabled = state.powerEnabled,
+                togglingPower = state.togglingPower,
+                onPowerToggle = onPowerToggle,
+                open = open,
+            ) {
                 attention.forEach { row ->
                     CapabilityListItem(row, refreshing = false, inStatusCard = true) { onCapabilityAction(row) }
                 }
@@ -442,6 +485,9 @@ private fun HomeContent(
 private fun StatusCard(
     clientState: ClientState,
     homeStatus: HomeStatus,
+    powerEnabled: Boolean,
+    togglingPower: Boolean,
+    onPowerToggle: (Boolean) -> Unit,
     open: (HomeDestination) -> Unit,
     rows: @Composable ColumnScope.() -> Unit,
 ) {
@@ -468,6 +514,7 @@ private fun StatusCard(
     )
     // The rows lead to what they state; only a Runtime that does not run has no row of its own.
     val failed = status.tone == StatusTone.Failed
+    val toggleLabel = stringResource(R.string.home_power_toggle_description)
     Card(
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = container, contentColor = content),
@@ -481,15 +528,46 @@ private fun StatusCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusIcon(status)
-            Column(Modifier.weight(1f).padding(start = 16.dp)) {
+            Column(Modifier.weight(1f).padding(start = 16.dp, end = 12.dp)) {
                 AnimatedContent(status.label, transitionSpec = { StatusTextTransition }, label = "status") {
                     Text(stringResource(it), style = MaterialTheme.typography.headlineSmall)
                 }
-                (clientState as? ClientState.Unavailable)?.reason?.let { reason ->
-                    Text(stringResource(ReasonText.resource(reason)), style = MaterialTheme.typography.bodyMedium)
+                if (homeStatus == HomeStatus.Paused) {
+                    Text(
+                        stringResource(R.string.home_state_off_detail),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = content.copy(alpha = 0.8f),
+                    )
+                } else {
+                    (clientState as? ClientState.Unavailable)?.reason?.let { reason ->
+                        Text(stringResource(ReasonText.resource(reason)), style = MaterialTheme.typography.bodyMedium)
+                    }
                 }
             }
-            if (failed) RowChevron()
+            if (failed) {
+                RowChevron()
+            } else {
+                val switchColors = if (status.tone == StatusTone.Ready) {
+                    SwitchDefaults.colors(
+                        checkedThumbColor = colors.primary,
+                        checkedTrackColor = colors.onPrimary,
+                        uncheckedThumbColor = colors.onPrimary,
+                        uncheckedTrackColor = colors.onPrimary.copy(alpha = 0.24f),
+                        uncheckedBorderColor = colors.onPrimary.copy(alpha = 0.5f),
+                    )
+                } else {
+                    SwitchDefaults.colors()
+                }
+                Switch(
+                    checked = powerEnabled,
+                    onCheckedChange = onPowerToggle,
+                    enabled = !togglingPower,
+                    colors = switchColors,
+                    modifier = Modifier
+                        .testTag("home:power:switch")
+                        .semantics { contentDescription = toggleLabel },
+                )
+            }
         }
         HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = content.copy(alpha = 0.16f))
         Column(Modifier.animateContentSize().padding(vertical = 8.dp), content = rows)
@@ -647,6 +725,7 @@ private data class StatusLook(
 private fun statusLook(status: HomeStatus): StatusLook = when (status) {
     HomeStatus.Unavailable -> StatusLook(R.string.state_unavailable, R.drawable.ic_status_error, StatusTone.Failed)
     HomeStatus.Starting -> working(R.string.state_starting)
+    HomeStatus.Paused -> StatusLook(R.string.home_state_off, R.drawable.ic_power, StatusTone.Pending)
     HomeStatus.NeedsAttention -> StatusLook(R.string.home_attention, R.drawable.ic_status_error, StatusTone.Pending)
     HomeStatus.Checking -> working(R.string.capabilities_checking)
     HomeStatus.Usable -> StatusLook(R.string.home_state_usable, R.drawable.ic_status_success, StatusTone.Ready)

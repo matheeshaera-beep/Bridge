@@ -43,7 +43,9 @@ internal class RuntimeProcessGraph(application: Application) {
     val keepAliveSettings: KeepAliveSettings
     val androidExecutionRegistry: AndroidExecutionRegistry
     val visualDisplay: VisualDisplayTracker
-    val visualSceneActivity = VisualSceneActivity()
+    val visualSceneActivity = VisualSceneActivity(onWatching = { watch ->
+        accessibilityService?.watchSceneEvents(watch)
+    })
 
     /** While Android has it connected. */
     @Volatile

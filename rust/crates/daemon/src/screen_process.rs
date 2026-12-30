@@ -94,6 +94,15 @@ impl ScreenProcess {
         answered
     }
 
+    /// Cleanly terminates the screen helper process if running (e.g. when toggled off).
+    pub(crate) fn stop(&self) {
+        if let Ok(mut running) = self.running.lock()
+            && let Some(mut process) = running.take()
+        {
+            let _ = process.leave();
+        }
+    }
+
     fn start(&self) -> Result<Running, DomainError> {
         let mut child = Command::new("/system/bin/app_process")
             .env("CLASSPATH", &self.apk)
@@ -131,8 +140,10 @@ impl Running {
     ) -> Result<SecondScreenReply, DomainError> {
         let deadline = Instant::now() + ANSWER_TIMEOUT;
         let length = u32::try_from(request.len()).map_err(|_| unanswered())?;
-        self.send(&length.to_be_bytes(), deadline, claim)?;
-        self.send(request, deadline, claim)?;
+        let mut frame = Vec::with_capacity(4 + request.len());
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(request);
+        self.send(&frame, deadline, claim)?;
         let facts = self.part(deadline, claim)?;
         let image = self.part(deadline, claim)?;
         Ok(SecondScreenReply {
@@ -192,28 +203,77 @@ impl Running {
     }
 }
 
-/// Waits until `fd` can be read or written.
+/// Waits until `fd` can be read or written, waking immediately on cancellation via `claim.on_stop`
+/// with zero periodic polling wakeups.
 fn wait_for(
     fd: i32,
     events: libc::c_short,
     deadline: Instant,
     claim: Option<&LocalExecutionClaim>,
 ) -> Result<(), DomainError> {
+    let cancel_read = claim.and_then(|claim| {
+        persistence::guard_pipe().ok().map(|(read, mut write)| {
+            claim.on_stop(move || {
+                let _ = write.write_all(&[1]);
+            });
+            read
+        })
+    });
     loop {
+        if let Some(claim) = claim {
+            claim.checkpoint()?;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
-        let wait = match claim {
-            Some(claim) => {
-                claim.checkpoint()?;
-                left.min(CANCEL_POLL)
+        if left.is_zero() {
+            return Err(DomainError::new(
+                ErrorCode::Timeout,
+                "screen process did not answer in time",
+            ));
+        }
+        let (count, wait) = if let Some(cancel) = cancel_read.as_ref() {
+            let mut pfds = [
+                libc::pollfd {
+                    fd,
+                    events,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: cancel.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                },
+            ];
+            let count = unsafe {
+                libc::poll(
+                    pfds.as_mut_ptr(),
+                    pfds.len() as _,
+                    left.as_millis().min(i32::MAX as u128).max(1) as libc::c_int,
+                )
+            };
+            if count > 0 && pfds[0].revents == 0 && pfds[1].revents != 0 {
+                continue;
             }
-            None => left,
+            (count, left)
+        } else {
+            let wait = if claim.is_some() {
+                left.min(CANCEL_POLL)
+            } else {
+                left
+            };
+            let mut ready = libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            };
+            let count = unsafe {
+                libc::poll(
+                    &mut ready,
+                    1,
+                    wait.as_millis().min(i32::MAX as u128).max(1) as libc::c_int,
+                )
+            };
+            (count, wait)
         };
-        let mut ready = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        let count = unsafe { libc::poll(&mut ready, 1, wait.as_millis() as libc::c_int) };
         if count < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }

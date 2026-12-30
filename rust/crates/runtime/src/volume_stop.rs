@@ -32,16 +32,18 @@ impl VolumeDownPresses {
 #[cfg(unix)]
 mod keys {
     use super::VolumeDownPresses;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use std::{
         fs::{File, OpenOptions},
         io::{self, Read},
         os::unix::fs::OpenOptionsExt,
         process::{Command, Stdio},
-        thread,
-        time::Duration,
     };
 
-    const LOOK_EVERY: Duration = Duration::from_millis(100);
+    const POLL_TIMEOUT: Timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 500_000_000,
+    };
     /// `struct input_event` of a 64-bit kernel: seconds, microseconds, type, code, value.
     const EVENT_BYTES: usize = 24;
     const EV_KEY: u16 = 1;
@@ -56,9 +58,27 @@ mod keys {
         let mut keys = open_keys()?;
         let mut presses = VolumeDownPresses::new();
         while wanted() && !keys.is_empty() {
-            thread::sleep(LOOK_EVERY);
+            let ready_flags: Vec<PollFlags> = {
+                let mut fds: Vec<PollFd<'_>> = keys
+                    .iter()
+                    .map(|key| PollFd::new(key, PollFlags::IN))
+                    .collect();
+                match poll(&mut fds, Some(&POLL_TIMEOUT)) {
+                    Ok(0) => continue,
+                    Ok(_) => fds.iter().map(PollFd::revents).collect(),
+                    Err(_) => continue,
+                }
+            };
             let mut pressed = Vec::new();
-            keys.retain_mut(|key| read_presses(key, &mut pressed));
+            let mut index = 0;
+            keys.retain_mut(|key| {
+                let revents = ready_flags[index];
+                index += 1;
+                if revents.is_empty() {
+                    return true;
+                }
+                read_presses(key, &mut pressed)
+            });
             for at_ms in pressed {
                 if presses.press(at_ms) {
                     stop();

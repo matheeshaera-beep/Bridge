@@ -1,0 +1,120 @@
+name: Debug Pre-Release
+
+on:
+  push:
+    tags:
+      - "v*-debug.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Pre-release tag name"
+        required: true
+        default: "v0.9.9-debug.1"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: prerelease-debug-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Debug Pre-Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: go/tsnet-helper/go.sum
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/bin/cargo-ndk
+          key: cargo-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Install the pinned toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flex bison
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;android-33" "platforms;android-34" "platforms;android-35" "platforms;android-36" "platforms;android-37.0" \
+            "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.31.6" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          rustup toolchain install 1.98.0 --profile minimal --component clippy \
+            --target aarch64-linux-android --target x86_64-linux-android
+          command -v cargo-ndk || cargo +1.98.0 install --locked cargo-ndk --version 4.1.2
+          pwsh -NoProfile -File tools/check-toolchain.ps1
+      - name: Build Root Magisk debug module and Standalone debug APKs
+        run: |
+          pwsh -NoProfile -File tools/build-libpcap.ps1
+          ./gradlew :standalone:assembleDebug :root-frontend:assembleDebugMagiskModule --console=plain
+      - name: Publish GitHub Pre-Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          MAGISK="root-frontend/build/outputs/magisk/droidbridge-debug-magisk.zip"
+          ROOT_APK="root-frontend/build/outputs/apk/debug/root-frontend-debug.apk"
+          STANDALONE_ARM64="standalone/build/outputs/apk/debug/standalone-arm64-v8a-debug.apk"
+          STANDALONE_X86="standalone/build/outputs/apk/debug/standalone-x86_64-debug.apk"
+
+          SHA_MAGISK=$(sha256sum "$MAGISK" | awk '{print $1}')
+          SHA_ROOT=$(sha256sum "$ROOT_APK" | awk '{print $1}')
+          SHA_ARM64=$(sha256sum "$STANDALONE_ARM64" | awk '{print $1}')
+          SHA_X86=$(sha256sum "$STANDALONE_X86" | awk '{print $1}')
+
+          sed 's/^          //' > /tmp/release-notes.md <<EOF
+          Debug test pre-release containing zero-idle battery optimizations, sub-millisecond tool-call dispatch improvements, and the Home master power toggle.
+
+          ### Included Artifacts
+          - **\`droidbridge-debug-magisk.zip\`** *(Recommended for rooted arm64 devices like Pixel 7a)* — Flashable debug Magisk module (\`droidbridge_debug\`, installs side-by-side with stable) containing updated \`droidbridged\`, \`droidbridge-supervisor\`, \`droidbridge-exec-guard\`, \`droidbridge-tsnet\`, \`cloudflared\`, API 33–37 framework helper DEX JARs, and bundled \`frontend.apk\` (\`com.droidbridge.root.debug\`).
+          - **\`root-frontend-debug.apk\`** — Root Edition debug frontend APK (\`com.droidbridge.root.debug\`).
+          - **\`standalone-arm64-v8a-debug.apk\`** — Standalone Edition arm64-v8a debug APK (\`com.droidbridge.standalone.debug\`).
+          - **\`standalone-x86_64-debug.apk\`** — Standalone Edition x86_64 debug APK.
+
+          ### Highlights
+          - **0 idle wakeups:** Event-driven root daemon (passive abstract socket, \`NETLINK_ROUTE\` watcher, \`inotify\` watcher, Bionic \`__system_property_get\` FFI, indefinite \`Condvar\` sleep), background-safe frontend polling, auto-exiting idle helpers, and screen-off broadcast waiting.
+          - **Radio & tunnel efficiency:** Suspends \`tsnet\`/\`cloudflared\` when network is lost, reduces Cloudflared HA connections to 1, pools \`tsnet\` connections & gzip writers, skips re-compressing PNG/JPEG responses.
+          - **Sub-ms tool-call dispatch:** Cached lease validation, removed redundant per-call \`fsync\`s, \`pidfd_open\` + \`poll\` process wait, \`TCP_NODELAY\`, O(N) canonical conversion, zero-clone MCP ingress/response path, batched async \`ActivityLog\`, and cached Java reflection/binder handles.
+          - **Home master toggle:** One switch on Home turns off all connections, automations, and background helpers without erasing saved settings.
+
+          ### Optional External Tunnel Hook (e.g. \`ngrok\` on Pixel 7a)
+          Save as \`/data/adb/droidbridge/on-power.sh\` (\`chown 0:0 && chmod 700\`) to stop/start \`ngrok\` automatically with the Home switch:
+          \`\`\`sh
+          #!/system/bin/sh
+          [ "\$1" = "on" ] && exec /data/adb/droidbridge-ngrok/ngrok-ctl.sh start || exec /data/adb/droidbridge-ngrok/ngrok-ctl.sh stop
+          \`\`\`
+
+          ### SHA-256 Checksums
+          - \`droidbridge-debug-magisk.zip\`: \`${SHA_MAGISK}\`
+          - \`root-frontend-debug.apk\`: \`${SHA_ROOT}\`
+          - \`standalone-arm64-v8a-debug.apk\`: \`${SHA_ARM64}\`
+          - \`standalone-x86_64-debug.apk\`: \`${SHA_X86}\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" --clobber \
+              "$MAGISK" "$ROOT_APK" "$STANDALONE_ARM64" "$STANDALONE_X86"
+            gh release edit "$TAG" --prerelease --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "DroidBridge ${TAG} (Zero-Idle Battery + Sub-ms Latency + Home Toggle)" \
+              --notes-file /tmp/release-notes.md \
+              "$MAGISK" "$ROOT_APK" "$STANDALONE_ARM64" "$STANDALONE_X86"
+          fi

@@ -221,7 +221,6 @@ mod unix {
     /// own, so this window normally closes on its own.
     const STREAM_EOF_WAIT_MS: u64 = 2_000;
     const STREAM_STOP_WAIT_MS: u64 = 500;
-    const DRAIN_POLL_MS: i32 = 25;
     const REAP_POLL_MS: u64 = 20;
     const READ_CHUNK_BYTES: usize = 16_384;
 
@@ -294,7 +293,7 @@ mod unix {
                 Err(error) => return Err(os("cannot create execution guard directory")(error)),
             }
         }
-        sync_directory(directory)
+        Ok(())
     }
 
     impl ExecutionGuard {
@@ -320,7 +319,8 @@ mod unix {
 
         /// Writes the identity frame and returns the proof the guard must inherit. The header is
         /// the whole proof until the guard records a start, which is what makes an aborted proof
-        /// distinguishable from an unsettled one.
+        /// distinguishable from an unsettled one. Guard proofs are scoped to `boot_id`, so Linux
+        /// page-cache writes suffice for same-boot crash recovery without flash `fsync` stalls.
         pub fn prepare(&self, execution_id: &UuidV4) -> Result<fs::File, DomainError> {
             if self.quarantine.is_flagged() || !guard_proof_capacity_available(&self.base) {
                 return Err(DomainError::new(
@@ -339,10 +339,9 @@ mod unix {
                 .mode(0o600)
                 .open(&proof_path)
                 .map_err(os("cannot create execution guard proof"))?;
-            if let Err(error) = proof.write_all(&header).and_then(|()| proof.sync_all()) {
+            if let Err(error) = proof.write_all(&header) {
                 drop(proof);
                 let _ = fs::remove_file(proof_path);
-                let _ = sync_directory(&directory);
                 return Err(os("guard proof header write failed")(error));
             }
             Ok(proof)
@@ -404,8 +403,7 @@ mod unix {
 
         fn remove(&self, execution_id: &UuidV4) -> Result<(), DomainError> {
             fs::remove_file(self.proof_path(execution_id))
-                .map_err(os("cannot remove execution guard proof"))?;
-            sync_directory(&self.directory())
+                .map_err(os("cannot remove execution guard proof"))
         }
 
         /// Reports a pre-start failure. A proof that is still exactly its identity frame proves no
@@ -491,6 +489,8 @@ mod unix {
 
             let limit = usize::try_from(request.max_output_bytes).unwrap_or(usize::MAX);
             let stop = Arc::new(AtomicBool::new(false));
+            let (stop_read, stop_write) = guard_pipe().map_err(guard_setup_failure)?;
+            let stop_read = Arc::new(stop_read);
             let (sender, receiver) = channel();
             let memory = || {
                 Sink::Memory(
@@ -507,9 +507,10 @@ mod unix {
                 (true, stderr_read, memory()),
             ] {
                 let stop = Arc::clone(&stop);
+                let stop_read = Arc::clone(&stop_read);
                 let sender = sender.clone();
                 thread::spawn(move || {
-                    let _ = sender.send((is_stderr, drain(input, limit, &stop, sink)));
+                    let _ = sender.send((is_stderr, drain(input, limit, &stop, &stop_read, sink)));
                 });
             }
             drop(sender);
@@ -523,7 +524,7 @@ mod unix {
             let reaped = reap(&mut child, pid, request.timeout_ms, claim);
             drop(lifetime_write);
             // The threads are not waited for: a process that outlived its guard can hold a pipe open.
-            let streams = collect_streams(&receiver, &stop);
+            let streams = collect_streams(&receiver, &stop, stop_write);
 
             let settlement = self
                 .settle(execution_id)
@@ -563,22 +564,33 @@ mod unix {
 
     /// Waits for the guard while it stays reachable for cancellation and for the deadline. The
     /// guard turns both into verified cleanup, so this only escalates when the guard itself stops
-    /// answering.
+    /// answering. Uses `pidfd_open` + an event-driven cancel pipe for zero periodic wakeups.
     fn reap(
         child: &mut Child,
         pid: i32,
         timeout_ms: u64,
         claim: &LocalExecutionClaim,
     ) -> Result<Reaped, DomainError> {
+        let pidfd = open_pidfd(pid);
+        let cancel_read = if pidfd >= 0 {
+            guard_pipe().ok().map(|(read, mut write)| {
+                claim.on_stop(move || {
+                    let _ = write.write_all(&[1]);
+                });
+                read
+            })
+        } else {
+            None
+        };
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut signalled: Option<Instant> = None;
         let mut timed_out = false;
-        loop {
+        let result = loop {
             if let Some(status) = child
                 .try_wait()
                 .map_err(os("cannot observe the execution guard"))?
             {
-                return Ok(Reaped {
+                break Ok(Reaped {
                     exit_code: status.code().or_else(|| status.signal().map(|s| 128 + s)),
                     timed_out,
                 });
@@ -606,12 +618,77 @@ mod unix {
                 // no longer report verified cleanup for this run.
                 signal(pid, libc::SIGKILL);
                 let _ = child.wait();
-                return Ok(Reaped {
+                break Ok(Reaped {
                     exit_code: None,
                     timed_out,
                 });
             }
-            thread::sleep(Duration::from_millis(REAP_POLL_MS));
+            let next_deadline = signalled
+                .map(|at| at + Duration::from_millis(GUARD_SETTLE_MS))
+                .unwrap_or(deadline);
+            let remaining = next_deadline.saturating_duration_since(now);
+            if pidfd >= 0 {
+                if signalled.is_none()
+                    && let Some(cancel) = cancel_read.as_ref()
+                {
+                    let wait_ms = remaining
+                        .as_millis()
+                        .min(i32::MAX as u128)
+                        .max(1) as libc::c_int;
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: pidfd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: cancel.as_raw_fd(),
+                            events: libc::POLLIN | libc::POLLHUP,
+                            revents: 0,
+                        },
+                    ];
+                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, wait_ms) };
+                } else {
+                    let wait_ms = if signalled.is_some() {
+                        remaining.as_millis().min(i32::MAX as u128).max(1) as libc::c_int
+                    } else {
+                        remaining
+                            .min(Duration::from_millis(100))
+                            .as_millis()
+                            .max(1) as libc::c_int
+                    };
+                    let mut pfd = libc::pollfd {
+                        fd: pidfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+                }
+            } else {
+                thread::sleep(Duration::from_millis(REAP_POLL_MS));
+            }
+        };
+        if pidfd >= 0 {
+            unsafe { libc::close(pidfd) };
+        }
+        result
+    }
+
+    fn open_pidfd(pid: i32) -> libc::c_int {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let fd = unsafe {
+                libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint)
+            } as libc::c_int;
+            if fd >= 0 {
+                let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+            fd
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let _ = pid;
+            -1
         }
     }
 
@@ -648,14 +725,17 @@ mod unix {
     }
 
     /// Keeps the bounded prefix of one stream and reads on to end-of-file, so the writer is never
-    /// blocked by this process.
+    /// blocked by this process. Blocks in `poll(..., -1)` on `[pipe_fd, stop_read_fd]` with zero
+    /// periodic wakeups while the command runs.
     fn drain(
         input: fs::File,
         limit: usize,
         stop: &AtomicBool,
+        stop_read: &fs::File,
         mut sink: Sink,
     ) -> Result<BoundedStream, DomainError> {
         let fd = input.as_raw_fd();
+        let stop_fd = stop_read.as_raw_fd();
         let mut kept = 0_usize;
         let mut truncated = false;
         let mut buffer = vec![0_u8; READ_CHUNK_BYTES];
@@ -672,13 +752,33 @@ mod unix {
                     "command output did not reach end-of-file",
                 ));
             }
-            let mut descriptor = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
+            let ready = if stopped {
+                let mut descriptor = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                unsafe { libc::poll(&mut descriptor, 1, 0) }
+            } else {
+                let mut descriptors = [
+                    libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: stop_fd,
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    },
+                ];
+                let res = unsafe { libc::poll(descriptors.as_mut_ptr(), 2, -1) };
+                if res > 0 && descriptors[0].revents == 0 && descriptors[1].revents != 0 {
+                    // Forced stop signalled via closed stop_write pipe; re-check loop.
+                    continue;
+                }
+                res
             };
-            let ready =
-                unsafe { libc::poll(&mut descriptor, 1, if stopped { 0 } else { DRAIN_POLL_MS }) };
             if ready < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() == io::ErrorKind::Interrupted {
@@ -731,13 +831,15 @@ mod unix {
     }
 
     /// Collects both retained streams. A verified cleanup means the guard's group is gone, so each
-    /// write end is closed and this window closes on its own; the stop flag only bounds the case
-    /// where a stream outlives its owner, where the settle step already reports unverified cleanup
-    /// and these bytes are never used.
+    /// write end is closed and this window closes on its own; the stop flag and stop pipe only
+    /// bound the case where a stream outlives its owner, where the settle step already reports
+    /// unverified cleanup and these bytes are never used.
     fn collect_streams(
         receiver: &Receiver<(bool, Result<BoundedStream, DomainError>)>,
         stop: &AtomicBool,
+        stop_write: fs::File,
     ) -> Result<(BoundedStream, BoundedStream), DomainError> {
+        let mut stop_write = Some(stop_write);
         let mut stdout = None;
         let mut stderr = None;
         let mut deadline = Instant::now() + Duration::from_millis(STREAM_EOF_WAIT_MS);
@@ -756,6 +858,7 @@ mod unix {
                     ));
                 }
                 stop.store(true, Ordering::Release);
+                stop_write.take();
                 forced = true;
                 deadline = now + Duration::from_millis(STREAM_STOP_WAIT_MS);
             }
@@ -767,10 +870,12 @@ mod unix {
                 Ok((false, Ok(stream))) => stdout = Some(stream),
                 Ok((_, Err(error))) => {
                     stop.store(true, Ordering::Release);
+                    stop_write.take();
                     return Err(error);
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     stop.store(true, Ordering::Release);
+                    stop_write.take();
                     return Err(DomainError::new(
                         ErrorCode::IoError,
                         "command output reader stopped without a result",

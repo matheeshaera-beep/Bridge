@@ -30,19 +30,22 @@ internal object McpHostBridge {
 
     @JvmStatic
     fun submit(envelope: ByteArray): ByteArray? {
-        val requestId = submissionRequestId(envelope) ?: return null
         val controller = host.get()
-            ?: return runtimeFailureEnvelope(
-                requestId,
-                ErrorToken.CapabilityUnavailable.wire,
-                "no Runtime host is installed in this process",
-            )
+            ?: return submissionRequestId(envelope)?.let { requestId ->
+                runtimeFailureEnvelope(
+                    requestId,
+                    ErrorToken.CapabilityUnavailable.wire,
+                    "no Runtime host is installed in this process",
+                )
+            }
         return runCatching { controller.submit(envelope) }.getOrElse { failure ->
-            runtimeFailureEnvelope(
-                requestId,
-                runtimeFailureCode(failure),
-                runtimeFailureMessage(failure),
-            )
+            submissionRequestId(envelope)?.let { requestId ->
+                runtimeFailureEnvelope(
+                    requestId,
+                    runtimeFailureCode(failure),
+                    runtimeFailureMessage(failure),
+                )
+            }
         }
     }
 

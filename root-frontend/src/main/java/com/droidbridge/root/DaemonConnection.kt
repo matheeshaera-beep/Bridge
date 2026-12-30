@@ -2,6 +2,7 @@ package com.droidbridge.root
 
 import android.net.LocalServerSocket
 import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import com.droidbridge.secondscreen.MainScreenNotice
 import com.droidbridge.secondscreen.MainScreenWindows
 import com.droidbridge.ui.client.ClientState
@@ -27,6 +28,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
@@ -54,14 +56,16 @@ data class DaemonStatus(
 )
 
 /**
- * The frontend link: this App listens on its abstract socket and the root daemon connects to it.
- * The App accepts only a root peer; the daemon in turn answers only this package's uid. Every
- * request is answered by the daemon, which is the only owner of the state the App shows.
+ * The frontend link: this App listens on its abstract socket for live daemon handovers and
+ * connects directly to the daemon's passive abstract socket on startup/foreground so neither side
+ * polls at idle. The App accepts only a root peer; the daemon in turn answers only this package's
+ * uid. Every request is answered by the daemon, which is the only owner of the state the App shows.
  */
 class DaemonConnection(
     private val packageName: String,
     private val socketName: String,
 ) : RuntimeConnection {
+    private val daemonSocketName: String = socketName.replace(".u0.v1", ".daemon.u0.v1")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutableState = MutableStateFlow<ClientState>(ClientState.Connecting)
     private val mutableDaemon = MutableStateFlow<DaemonStatus?>(null)
@@ -69,6 +73,7 @@ class DaemonConnection(
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
 
     private val link = MutableStateFlow<Link?>(null)
+    private val linkInstallLock = Any()
     private var absenceTimer: Job? = null
     private val refreshing = Mutex()
 
@@ -84,7 +89,7 @@ class DaemonConnection(
 
     private class Link(val socket: LocalSocket, val output: DataOutputStream)
 
-    /** Opens the socket the daemon connects to; the link lives as long as this process. */
+    /** Opens the handover socket and connects to the daemon's passive socket; zero polling at idle. */
     fun start(mainScreen: MainScreenNotice, windows: MainScreenWindows) {
         val server = LocalServerSocket(socketName)
         scope.launch {
@@ -109,16 +114,29 @@ class DaemonConnection(
         }
         armAbsenceTimer()
         Thread({ acceptLoop(server) }, "droidbridge-daemon-link").start()
+        scope.launch { tryConnectDaemon() }
+        // Only run the periodic UI refresh while the foreground UI is actively collecting state.
+        // When backgrounded or screen-off, subscriptionCount drops to 0 and zero timers wake up.
         scope.launch {
-            while (true) {
-                delay(REFRESH_MILLIS)
-                if (mutableState.subscriptionCount.value > 0) refresh()
-            }
+            mutableState.subscriptionCount
+                .map { it > 0 }
+                .distinctUntilChanged()
+                .collectLatest { subscribed ->
+                    if (!subscribed) return@collectLatest
+                    if (link.value == null) tryConnectDaemon() else refresh()
+                    while (true) {
+                        delay(REFRESH_MILLIS)
+                        if (link.value == null) tryConnectDaemon() else refresh()
+                    }
+                }
         }
     }
 
     override fun recheck() {
-        scope.launch { refresh() }
+        scope.launch {
+            if (link.value == null) tryConnectDaemon()
+            refresh()
+        }
     }
 
     override suspend fun submit(envelope: ByteArray): ByteArray {
@@ -206,6 +224,39 @@ class DaemonConnection(
         }
     }
 
+    private fun tryConnectDaemon() {
+        if (link.value != null) return
+        val socket = LocalSocket()
+        try {
+            socket.connect(LocalSocketAddress(daemonSocketName, LocalSocketAddress.Namespace.ABSTRACT))
+            if (socket.peerCredentials.uid != 0) {
+                runCatching { socket.close() }
+                return
+            }
+            val connected = handshake(socket)
+            if (!installLink(connected, replaceExisting = false)) {
+                runCatching { connected.socket.close() }
+            }
+        } catch (_: IOException) {
+            runCatching { socket.close() }
+        } catch (_: IllegalArgumentException) {
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun installLink(connected: Link, replaceExisting: Boolean): Boolean {
+        synchronized(linkInstallLock) {
+            val previous = link.value
+            if (previous != null && !replaceExisting) return false
+            link.value = connected
+            previous?.let { runCatching { it.socket.close() } }
+            absenceTimer?.cancel()
+        }
+        scope.launch { refresh() }
+        Thread({ readLoop(connected) }, "droidbridge-daemon-read").start()
+        return true
+    }
+
     private fun acceptLoop(server: LocalServerSocket) {
         while (true) {
             val socket = runCatching { server.accept() }.getOrNull() ?: continue
@@ -219,11 +270,7 @@ class DaemonConnection(
                 runCatching { socket.close() }
                 continue
             }
-            link.value?.let { previous -> runCatching { previous.socket.close() } }
-            link.value = connected
-            absenceTimer?.cancel()
-            scope.launch { refresh() }
-            readLoop(connected)
+            installLink(connected, replaceExisting = true)
         }
     }
 
@@ -271,8 +318,7 @@ class DaemonConnection(
         } catch (_: IllegalArgumentException) {
         } finally {
             runCatching { current.socket.close() }
-            if (link.value === current) {
-                link.value = null
+            if (link.compareAndSet(current, null)) {
                 pending.values.forEach { it.completeExceptionally(IOException("the root daemon disconnected")) }
                 mutableDaemon.value = null
                 mutableState.value = ClientState.Connecting

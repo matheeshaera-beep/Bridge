@@ -94,6 +94,13 @@ interface RuntimeConnection {
     suspend fun setStopControls(button: Boolean, volumeKeys: Boolean): String =
         connections("stop_controls_set", fields("button" to button, "volume_keys" to volumeKeys))
 
+    /** Whether DroidBridge as a whole is switched on: `{schema_version,enabled}` or `{error}`. */
+    suspend fun powerState(): String = connections("power_state")
+
+    /** Switches all connections, automations and background helpers on or off without erasing saved settings. */
+    suspend fun setPowerEnabled(enabled: Boolean): String =
+        connections("power_set_enabled", fields("enabled" to enabled))
+
     /** The S-UI-017 `{schema_version,blocker,cleanup}` reply or `{error}`. */
     suspend fun maintenanceState(): String
 

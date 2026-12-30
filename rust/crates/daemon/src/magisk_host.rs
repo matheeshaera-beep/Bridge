@@ -63,6 +63,7 @@ pub(crate) struct MagiskHost {
     helper_port: HelperPort,
     family_probes: [bool; 3],
     family_probed_at: Instant,
+    family_reprobe_delay: Duration,
     guard_ready: bool,
     module_ready: bool,
     wake_alarm_ready: bool,
@@ -70,6 +71,10 @@ pub(crate) struct MagiskHost {
     helper_generation: SourceGeneration,
     command_quarantine: GuardQuarantine,
     cleanup_watch: CleanupWatch,
+    recycle: Arc<crate::recycle::Recycle>,
+    second_screen: Arc<ScreenProcess>,
+    main_screen_input: Arc<ScreenProcess>,
+    powered_off: bool,
     /// The fault that ended this instance's resident Automation scheduler, published as explicit
     /// capability loss by the next runtime fact refresh.
     automation_fault: Arc<StdMutex<Option<DomainError>>>,
@@ -179,7 +184,13 @@ impl runtime::McpHost for HostSubmitter {
     ) -> runtime::PortFuture<'a, Result<Vec<u8>, DomainError>> {
         let submitter = self.clone();
         Box::pin(async move {
-            // The Core runs on this host's own reactor, whatever reactor the caller serves on.
+            // When McpListener shares this host's reactor, execute inline with zero spawn/wakeup hop.
+            if tokio::runtime::Handle::try_current()
+                .is_ok_and(|current| current.id() == self.handle.id())
+            {
+                return submitter.submit(envelope).await;
+            }
+            // Otherwise run the Core on this host's own reactor.
             self.handle
                 .spawn(async move { submitter.submit(envelope).await })
                 .await
@@ -194,6 +205,10 @@ impl runtime::McpHost for HostSubmitter {
         query: serde_json::Value,
     ) -> runtime::PortFuture<'a, Result<runtime::McpArtifactReply, DomainError>> {
         Box::pin(async move { self.answer_artifact_query(&query) })
+    }
+
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        Some(self.handle.clone())
     }
 }
 
@@ -212,6 +227,7 @@ type MagiskFilesystemSurface =
 const COMMAND_IDENTITIES: &[RunAs] = &[RunAs::Root];
 /// How often a helper family whose probe failed is probed again while the helper lives.
 const FAMILY_REPROBE_EVERY: Duration = Duration::from_secs(60);
+const FAMILY_REPROBE_MAX: Duration = Duration::from_secs(600);
 
 /// The Magisk host's own capture backend and observation source, so this host owns every
 /// `network.inspect` field family and the raw capture/injection primitive (S-NET-001, S-NET-005).
@@ -237,16 +253,29 @@ type MagiskExecutionSurface = CompositeExecutionSurface<
     MagiskAndroidSurface,
 >;
 
+pub(crate) struct MagiskActivation<'a> {
+    pub(crate) store: Arc<StateStore>,
+    pub(crate) identity: &'a ModuleIdentity,
+    pub(crate) module_root: &'a Path,
+    pub(crate) canonical_base: &'a Path,
+    pub(crate) sdk_int: u32,
+    pub(crate) owner: RuntimeOwner,
+    pub(crate) recycle: Arc<crate::recycle::Recycle>,
+    pub(crate) power_enabled: bool,
+}
+
 impl MagiskHost {
-    pub(crate) fn activate(
-        store: Arc<StateStore>,
-        identity: &ModuleIdentity,
-        module_root: &Path,
-        canonical_base: &Path,
-        sdk_int: u32,
-        owner: RuntimeOwner,
-        recycle: Arc<crate::recycle::Recycle>,
-    ) -> Result<Self, DomainError> {
+    pub(crate) fn activate(activation: MagiskActivation<'_>) -> Result<Self, DomainError> {
+        let MagiskActivation {
+            store,
+            identity,
+            module_root,
+            canonical_base,
+            sdk_int,
+            owner,
+            recycle,
+            power_enabled,
+        } = activation;
         let instance_id = new_uuid()?;
         let boot_id = read_boot_id()?;
         let live = RuntimeLive {
@@ -331,13 +360,18 @@ impl MagiskHost {
             capability_generation.current(),
         )?;
         let notification_events = NotificationEvents::new(identity.frontend_package);
-        let helper = framework_boot_completed()
+        {
+            let wake_recycle = Arc::clone(&recycle);
+            notification_events.on_want_changed(move |_| wake_recycle.wake());
+        }
+        let helper = (power_enabled && framework_boot_completed())
             .then(|| {
                 FrameworkHelper::start(
                     module_root,
                     sdk_int,
                     helper_generation.current(),
                     notification_events.clone(),
+                    Arc::clone(&recycle),
                 )
                 .ok()
             })
@@ -378,7 +412,7 @@ impl MagiskHost {
             canonical_base.to_path_buf(),
             boot_id.clone(),
             capabilities.clone(),
-            recycle,
+            Arc::clone(&recycle),
         );
         // Guards this start found unsettled may still write their verdicts.
         if !recovery.guards_are_clean() {
@@ -414,6 +448,18 @@ impl MagiskHost {
             crate::command::guard_path(module_root),
         ));
         let content = RootContentPort::new(canonical_base.to_path_buf(), command_root.clone());
+        let second_screen = Arc::new(ScreenProcess::new(
+            module_root.join("frontend.apk"),
+            "com.droidbridge.root.SecondScreenServer",
+            vec![identity.frontend_package],
+            true,
+        ));
+        let main_screen_input = Arc::new(ScreenProcess::new(
+            module_root.join("frontend.apk"),
+            "com.droidbridge.root.MainScreenInputServer",
+            Vec::new(),
+            false,
+        ));
         let executions = CompositeExecutionSurface::new(
             NativeFilesystemExecutionSurface::new(
                 canonical_base.to_path_buf(),
@@ -454,18 +500,8 @@ impl MagiskHost {
                     content,
                     helper_port.clone(),
                     module_root.join("frontend.apk"),
-                    ScreenProcess::new(
-                        module_root.join("frontend.apk"),
-                        "com.droidbridge.root.SecondScreenServer",
-                        vec![identity.frontend_package],
-                        true,
-                    ),
-                    ScreenProcess::new(
-                        module_root.join("frontend.apk"),
-                        "com.droidbridge.root.MainScreenInputServer",
-                        Vec::new(),
-                        false,
-                    ),
+                    Arc::clone(&second_screen),
+                    Arc::clone(&main_screen_input),
                 )),
         );
         let core = RuntimeCore::new(
@@ -478,7 +514,9 @@ impl MagiskHost {
         .with_network_default_event_source(Arc::new(NativeNetworkDefaultEventSource::default()))
         .with_notification_events(notification_events);
         let async_runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(2)
+            .thread_keep_alive(Duration::from_secs(5))
+            .thread_name("droidbridge-rt")
             .enable_all()
             .build()
             .map_err(|_| DomainError::new(ErrorCode::InternalError, "Runtime executor failed"))?;
@@ -543,6 +581,7 @@ impl MagiskHost {
             helper_port,
             family_probes,
             family_probed_at: Instant::now(),
+            family_reprobe_delay: FAMILY_REPROBE_EVERY,
             guard_ready,
             module_ready: true,
             wake_alarm_ready,
@@ -550,6 +589,10 @@ impl MagiskHost {
             helper_generation,
             command_quarantine,
             cleanup_watch,
+            recycle,
+            second_screen,
+            main_screen_input,
+            powered_off: false,
             automation_fault,
             async_runtime,
         })
@@ -596,6 +639,49 @@ impl MagiskHost {
         drop(submitter);
         async_runtime.shutdown_timeout(Duration::from_secs(5));
         drop(lease);
+    }
+
+    /// Suspends automations, screen helpers, volume watcher, and framework helper
+    /// when the user turns off the master Home power toggle (0 idle battery use).
+    pub(crate) fn suspend_for_power_off(&mut self) {
+        if self.powered_off {
+            return;
+        }
+        self.powered_off = true;
+        VOLUME_STOP.end();
+        self.second_screen.stop();
+        self.main_screen_input.stop();
+        self.submitter.core.set_power_paused(true);
+        if self.helper.take().is_some() {
+            self.helper_port.withdraw();
+            let _ = self.publish_helper_state(false);
+        }
+    }
+
+    /// Resumes automations and schedules helper restart when the Home power toggle turns ON.
+    pub(crate) fn resume_from_power_off(&mut self) {
+        if !self.powered_off {
+            return;
+        }
+        self.powered_off = false;
+        self.submitter.core.set_power_paused(false);
+        self.recycle.wake();
+    }
+
+    /// Next time the daemon loop needs to wake for host maintenance, or `None` when completely
+    /// healthy and idle (enabling zero periodic wakeups).
+    pub(crate) fn next_refresh_deadline(&self) -> Option<Instant> {
+        if self.powered_off {
+            return None;
+        }
+        if self.helper.is_none() {
+            return (self.module_ready && self.guard_ready)
+                .then(|| Instant::now() + Duration::from_secs(5));
+        }
+        if self.family_probes.iter().any(|ok| !ok) {
+            return Some(self.family_probed_at + self.family_reprobe_delay);
+        }
+        None
     }
 
     pub(crate) fn refresh_runtime_facts(
@@ -667,8 +753,14 @@ impl MagiskHost {
             }
         }
 
+        if self.powered_off {
+            return Ok(());
+        }
+
         if self.helper.as_mut().is_some_and(FrameworkHelper::is_alive) {
-            let retry_failed = self.family_probed_at.elapsed() >= FAMILY_REPROBE_EVERY;
+            let any_failed = self.family_probes.iter().any(|ok| !ok);
+            let retry_failed =
+                any_failed && self.family_probed_at.elapsed() >= self.family_reprobe_delay;
             if retry_failed {
                 self.family_probed_at = Instant::now();
             }
@@ -680,6 +772,12 @@ impl MagiskHost {
                     retry_failed,
                     |family| probe_family(helper, family),
                 );
+                if probes.iter().all(|ok| *ok) {
+                    self.family_reprobe_delay = FAMILY_REPROBE_EVERY;
+                } else if retry_failed {
+                    self.family_reprobe_delay =
+                        (self.family_reprobe_delay * 2).min(FAMILY_REPROBE_MAX);
+                }
                 if probes != self.family_probes {
                     self.family_probes = probes;
                     self.publish_helper_state(true)?;
@@ -703,6 +801,7 @@ impl MagiskHost {
             sdk_int,
             helper_generation,
             notification_events.clone(),
+            Arc::clone(&self.recycle),
         ) {
             helper.watch_notifications(notification_events.wanted());
             self.helper_port
@@ -710,6 +809,7 @@ impl MagiskHost {
             name_device(&self.vertical);
             self.family_probes = probe_families(&helper);
             self.family_probed_at = Instant::now();
+            self.family_reprobe_delay = FAMILY_REPROBE_EVERY;
             self.helper = Some(helper);
             self.publish_helper_state(true)?;
         }
@@ -802,7 +902,31 @@ fn device_name() -> Option<String> {
     Some(name)
 }
 
+#[cfg(target_os = "android")]
+unsafe extern "C" {
+    fn __system_property_get(name: *const libc::c_char, value: *mut libc::c_char) -> libc::c_int;
+}
+
 pub(crate) fn fixed_property(name: &str) -> Result<String, DomainError> {
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(c_name) = std::ffi::CString::new(name) {
+            let mut buffer = [0 as libc::c_char; 92];
+            let len = unsafe { __system_property_get(c_name.as_ptr(), buffer.as_mut_ptr()) };
+            if len > 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), len as usize)
+                };
+                if let Ok(value) = std::str::from_utf8(bytes) {
+                    let trimmed = value.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(trimmed.to_owned());
+                    }
+                }
+            }
+            return Err(io_error("Android property is empty"));
+        }
+    }
     let output = Command::new("/system/bin/getprop")
         .arg(name)
         .output()
@@ -980,6 +1104,7 @@ impl FrameworkHelper {
         sdk_int: u32,
         generation: u64,
         notification_events: NotificationEvents,
+        recycle: Arc<crate::recycle::Recycle>,
     ) -> Result<Self, DomainError> {
         let registry = HelperRegistry::new(sdk_int, generation)?;
         let run_directory = module_root.join("run");
@@ -1084,6 +1209,7 @@ impl FrameworkHelper {
                 notification_events.publish(posted);
             }
             owner.give_up();
+            recycle.wake();
         });
         let (child, socket_path) = launch.finish();
         Ok(Self {

@@ -110,6 +110,64 @@ pub enum PublicPayload {
     },
 }
 
+impl PublicPayload {
+    pub fn operation_name(&self) -> &'static str {
+        match self {
+            Self::Context { call } => match call {
+                ContextCall::Status(_) => "context.status",
+                ContextCall::Catalog(_) => "context.catalog",
+                ContextCall::Diagnostics(_) => "context.diagnostics",
+            },
+            Self::Filesystem { call } => match call {
+                FilesystemCall::Inspect(_) => "filesystem.inspect",
+                FilesystemCall::Read(_) => "filesystem.read",
+                FilesystemCall::Write(_) => "filesystem.write",
+                FilesystemCall::Manage(_) => "filesystem.manage",
+                FilesystemCall::Download(_) => "filesystem.download",
+                FilesystemCall::Archive(_) => "filesystem.archive",
+            },
+            Self::Command { call } => match call {
+                CommandCall::Run(_) => "command.run",
+            },
+            Self::Network { call } => match call {
+                NetworkCall::Inspect(_) => "network.inspect",
+                NetworkCall::Capture(_) => "network.capture",
+                NetworkCall::Packet(_) => "network.packet",
+                NetworkCall::Diagnose(_) => "network.diagnose",
+            },
+            Self::Visual { call } => match call {
+                VisualCall::Observe(_) => "visual.observe",
+                VisualCall::View(_) => "visual.view",
+                VisualCall::Interact(_) => "visual.interact",
+                VisualCall::Sequence(_) => "visual.sequence",
+                VisualCall::ReadList(_) => "visual.read_list",
+                VisualCall::Lease(_) => "visual.lease",
+                VisualCall::SecondScreen(_) => "visual.second_screen",
+            },
+            Self::Android { call } => match call {
+                AndroidCall::Package(_) => "android.package",
+                AndroidCall::Launch(_) => "android.launch",
+                AndroidCall::Intent(_) => "android.intent",
+                AndroidCall::Clipboard(_) => "android.clipboard",
+                AndroidCall::Notification(_) => "android.notification",
+            },
+            Self::Automation { call } => match call {
+                AutomationCall::List(_) => "automation.list",
+                AutomationCall::Get(_) => "automation.get",
+                AutomationCall::Save(_) => "automation.save",
+                AutomationCall::SetEnabled(_) => "automation.set_enabled",
+                AutomationCall::Delete(_) => "automation.delete",
+                AutomationCall::Run(_) => "automation.run",
+            },
+            Self::TaskControl { call } => match call {
+                TaskControlCall::List(_) => "task_control.list",
+                TaskControlCall::Get(_) => "task_control.get",
+                TaskControlCall::Cancel(_) => "task_control.cancel",
+            },
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for PublicPayload {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut value = serde_json::Value::deserialize(deserializer)?;
@@ -129,7 +187,7 @@ impl<'de> Deserialize<'de> for PublicPayload {
             .remove("tool")
             .and_then(|value| value.as_str().map(ToOwned::to_owned))
             .ok_or_else(|| de::Error::custom("tool must be a string"))?;
-        let call = serde_json::Value::Object(object.clone());
+        let call = serde_json::Value::Object(std::mem::take(object));
         macro_rules! decode {
             ($type:ty, $variant:ident) => {
                 serde_json::from_value::<$type>(call)

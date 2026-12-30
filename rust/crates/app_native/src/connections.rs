@@ -407,6 +407,12 @@ pub extern "system" fn Java_com_droidbridge_standalone_runtimehost_NativeRuntime
     }
 }
 
+pub(crate) fn is_power_enabled() -> bool {
+    CONNECTIONS
+        .get()
+        .is_none_or(|connections| connections.is_power_enabled())
+}
+
 /// Runs one operation of the interface; null for a name that is not one of its operations.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_droidbridge_standalone_runtimehost_NativeRuntime_nativeConnectionsCall(
@@ -426,6 +432,17 @@ pub extern "system" fn Java_com_droidbridge_standalone_runtimehost_NativeRuntime
             if operation == runtime::STOP_CONTROLS_SET {
                 // Without a Runtime no agent is at work.
                 let _ = crate::with_host(|host| runtime::stop_choice_changed(&host.core));
+            }
+            if operation == runtime::POWER_SET_ENABLED
+                && let Some(enabled) = reply
+                    .as_ref()
+                    .and_then(|value| value.get("enabled"))
+                    .and_then(serde_json::Value::as_bool)
+            {
+                let _ = crate::with_host(|host| {
+                    host.core.set_power_paused(!enabled);
+                    Ok(())
+                });
             }
             match reply {
                 Some(reply) => Ok(owned.new_string(reply.to_string())?.into_raw()),

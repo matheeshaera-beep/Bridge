@@ -11,6 +11,7 @@ use std::{fs, io, path::PathBuf, sync::Arc};
 
 const MCP_FILE: &str = "mcp.json";
 const TUNNEL_FILE: &str = "tunnel.json";
+const POWER_FILE: &str = "power.json";
 const SCHEMA_VERSION: u32 = 1;
 const TOKEN_BYTES: usize = 32;
 const MAX_API_KEY_BYTES: usize = 512;
@@ -29,6 +30,13 @@ pub trait TunnelKeySeal: Send + Sync {
 pub struct SealedApiKey {
     pub ciphertext: String,
     pub iv: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PowerSettings {
+    schema_version: u32,
+    pub(crate) enabled: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -97,6 +105,31 @@ pub(crate) struct ConnectionSettings {
 impl ConnectionSettings {
     pub(crate) fn new(base: PathBuf, seal: Option<Arc<dyn TunnelKeySeal>>) -> Self {
         Self { base, seal }
+    }
+
+    /// The committed master power state; defaults to enabled until the user switches it off.
+    pub(crate) fn power(&self) -> Result<PowerSettings, DomainError> {
+        let read = read_bounded::<PowerSettings>(&self.base.join(POWER_FILE), MAX_SETTINGS_BYTES)?;
+        match read {
+            Some(settings) if settings.schema_version == SCHEMA_VERSION => Ok(settings),
+            Some(_) => Err(DomainError::new(
+                ErrorCode::IoError,
+                "power settings are invalid",
+            )),
+            None => Ok(PowerSettings {
+                schema_version: SCHEMA_VERSION,
+                enabled: true,
+            }),
+        }
+    }
+
+    pub(crate) fn commit_power(&self, enabled: bool) -> Result<PowerSettings, DomainError> {
+        let settings = PowerSettings {
+            schema_version: SCHEMA_VERSION,
+            enabled,
+        };
+        write_owner_only(&self.base, POWER_FILE, &settings)?;
+        Ok(settings)
     }
 
     /// The committed MCP settings; a first read commits MCP disabled with a fresh token.

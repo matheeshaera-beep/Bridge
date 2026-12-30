@@ -126,10 +126,13 @@ class DroidBridgeService : Service() {
 
         override fun connections(operation: String?, payload: String?): String {
             verifyCaller()
-            return this@DroidBridgeService.connections.call(
-                requireNotNull(operation),
-                Json.parseToJsonElement(requireNotNull(payload)).jsonObject,
-            )
+            val op = requireNotNull(operation)
+            val obj = Json.parseToJsonElement(requireNotNull(payload)).jsonObject
+            val reply = this@DroidBridgeService.connections.call(op, obj)
+            if (op == "power_set_enabled" && runCatching { JSONObject(reply).optBoolean("enabled", true) }.getOrDefault(true).not()) {
+                mediaProjection.stop()
+            }
+            return reply
         }
 
         override fun getMaintenanceState(): String {

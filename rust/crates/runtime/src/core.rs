@@ -91,6 +91,8 @@ pub struct RuntimeCore<P, A, E, C, H> {
     store_failed: Arc<AtomicBool>,
     /// Changed and read under the mutation lock, so nothing is admitted once it is closed.
     admission_open: Arc<AtomicBool>,
+    /// True while the user has switched off the Home master power toggle.
+    power_paused: Arc<AtomicBool>,
     pub(crate) user_stops: Arc<StdMutex<crate::user_stop::UserStops>>,
 }
 
@@ -113,6 +115,7 @@ impl<P, A, E, C, H> Clone for RuntimeCore<P, A, E, C, H> {
             commits: self.commits.clone(),
             store_failed: Arc::clone(&self.store_failed),
             admission_open: Arc::clone(&self.admission_open),
+            power_paused: Arc::clone(&self.power_paused),
             user_stops: Arc::clone(&self.user_stops),
         }
     }
@@ -150,12 +153,24 @@ where
             commits: watch::Sender::new(0),
             store_failed: Arc::new(AtomicBool::new(false)),
             admission_open: Arc::new(AtomicBool::new(true)),
+            power_paused: Arc::new(AtomicBool::new(false)),
             user_stops: Arc::default(),
         }
     }
 
     pub fn admission_open(&self) -> bool {
         self.admission_open.load(Ordering::SeqCst)
+    }
+
+    pub fn power_paused(&self) -> bool {
+        self.power_paused.load(Ordering::SeqCst)
+    }
+
+    /// Pauses or resumes background automation scheduling without altering saved automations or
+    /// colliding with update-maintenance admission locks.
+    pub fn set_power_paused(&self, paused: bool) {
+        self.power_paused.store(paused, Ordering::SeqCst);
+        self.canonical_changes.notify_one();
     }
 
     /// Closes admission for maintenance, to requests and Automations alike, once [idle] has shown
@@ -925,6 +940,7 @@ where
                 .await
             }
             crate::ExecutionCancelOutcome::CompletionWon => {
+                let mut commits = self.commits.subscribe();
                 tokio::time::timeout(std::time::Duration::from_secs(5), async {
                     loop {
                         let snapshot = self.get_task(task_id, terminal_at_ms).await?;
@@ -937,7 +953,12 @@ where
                         ) {
                             return Ok(snapshot);
                         }
-                        tokio::task::yield_now().await;
+                        if commits.changed().await.is_err() {
+                            return Err(DomainError::new(
+                                ErrorCode::IoError,
+                                "completed execution did not settle its Task",
+                            ));
+                        }
                     }
                 })
                 .await
@@ -1029,7 +1050,7 @@ where
             }
         }
         prune_task_history(&mut state, terminal_at_ms)?;
-        prune_synchronous_history(&mut state, terminal_at_ms);
+        prune_expired_requests(&mut state, terminal_at_ms);
         self.commit(state)?;
         Ok(interrupted)
     }
@@ -1843,51 +1864,58 @@ fn task_is_pinned(state: &RuntimeState, task: &TaskRecord, now_ms: u64) -> bool 
 /// store unwritable, so every admission path runs this first with the same clock. Whether anything
 /// was removed is returned: the state's size then has to be measured again.
 fn prune_expired_requests(state: &mut RuntimeState, now_ms: u64) -> bool {
-    let synchronous = prune_synchronous_history(state, now_ms);
-    prune_retained_mutations(state, now_ms) || synchronous
-}
-
-fn prune_synchronous_history(state: &mut RuntimeState, now_ms: u64) -> bool {
+    if state.synchronous_executions.is_empty() && state.retained_mutations.is_empty() {
+        return false;
+    }
     let retained_requests = state
         .dedup
         .entries()
         .iter()
         .filter(|entry| entry.expires_at_ms.is_none_or(|expiry| expiry > now_ms))
-        .map(|entry| entry.request_id.as_str().to_owned())
-        .collect::<HashSet<_>>();
-    let before = state.synchronous_executions.len();
+        .map(|entry| entry.request_id.as_str())
+        .collect::<HashSet<&str>>();
+    let sync_before = state.synchronous_executions.len();
     state.synchronous_executions.retain(|execution| {
         !execution.state.is_terminal() || retained_requests.contains(execution.request_id.as_str())
     });
-    state.synchronous_executions.len() != before
+    let mut_before = state.retained_mutations.len();
+    state
+        .retained_mutations
+        .retain(|record| retained_requests.contains(record.request_id.as_str()));
+    state.synchronous_executions.len() != sync_before
+        || state.retained_mutations.len() != mut_before
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: serde::Serialize>(value: &T) -> serde_json::Result<usize> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
 }
 
 fn retained_mutation_bytes(result: &serde_json::Value) -> Result<u64, DomainError> {
-    let encoded = serde_json::to_vec(result).map_err(|_| {
+    let encoded_len = json_encoded_len(result).map_err(|_| {
         DomainError::new(
             ErrorCode::InternalError,
             "retained mutation result encoding failed",
         )
     })?;
-    u64::try_from(encoded.len())
+    u64::try_from(encoded_len)
         .ok()
         .and_then(|bytes| bytes.checked_add(RETAINED_MUTATION_RECORD_BYTES))
         .ok_or_else(|| DomainError::new(ErrorCode::ResourceLimit, "store size overflow"))
-}
-
-fn prune_retained_mutations(state: &mut RuntimeState, now_ms: u64) -> bool {
-    let retained_requests = state
-        .dedup
-        .entries()
-        .iter()
-        .filter(|entry| entry.expires_at_ms.is_none_or(|expiry| expiry > now_ms))
-        .map(|entry| entry.request_id.as_str().to_owned())
-        .collect::<HashSet<_>>();
-    let before = state.retained_mutations.len();
-    state
-        .retained_mutations
-        .retain(|record| retained_requests.contains(record.request_id.as_str()));
-    state.retained_mutations.len() != before
 }
 
 fn measured_execution_outcome(
@@ -1899,9 +1927,9 @@ fn measured_execution_outcome(
             result,
             encoded_bytes: _,
         } => {
-            let measured = serde_json::to_vec(&result)
+            let measured = json_encoded_len(&result)
                 .map_err(|_| public_error(ErrorCode::InternalError, operation, false))?
-                .len() as u64;
+                as u64;
             Ok(ExecutionOutcome::SynchronousCompleted {
                 result,
                 encoded_bytes: measured,
@@ -1911,9 +1939,9 @@ fn measured_execution_outcome(
             error,
             encoded_bytes: _,
         } => {
-            let measured = serde_json::to_vec(&error)
+            let measured = json_encoded_len(&error)
                 .map_err(|_| public_error(ErrorCode::InternalError, operation, false))?
-                .len() as u64;
+                as u64;
             Ok(ExecutionOutcome::Failed {
                 error,
                 encoded_bytes: measured,

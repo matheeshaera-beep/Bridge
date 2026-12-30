@@ -52,8 +52,8 @@ impl<C> MagiskVisualPort<C> {
         content: RootContentPort,
         helper: HelperPort,
         frontend_apk: PathBuf,
-        second_screen: ScreenProcess,
-        main_screen_input: ScreenProcess,
+        second_screen: Arc<ScreenProcess>,
+        main_screen_input: Arc<ScreenProcess>,
     ) -> Self {
         Self {
             capabilities,
@@ -61,8 +61,8 @@ impl<C> MagiskVisualPort<C> {
             root,
             content,
             frontend_apk,
-            second_screen: Arc::new(second_screen),
-            main_screen_input: Arc::new(main_screen_input),
+            second_screen,
+            main_screen_input,
         }
     }
 }
