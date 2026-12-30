@@ -255,7 +255,10 @@ impl Inner {
     fn set_state(&self, next: PushRelayState) {
         let prev = self.state.swap(next as u8, Ordering::SeqCst);
         if prev != next as u8 {
-            (self.on_state_change)(next);
+            let cb = Arc::clone(&self.on_state_change);
+            let _ = std::thread::Builder::new()
+                .name("droidbridge-push-state".to_owned())
+                .spawn(move || cb(next));
         }
     }
 }

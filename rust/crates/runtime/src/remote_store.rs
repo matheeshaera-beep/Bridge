@@ -614,14 +614,21 @@ impl RemoteAccessManager {
     }
 
     fn reconcile_ngrok(&mut self, route: NgrokRoute, on_change: Arc<dyn Fn() + Send + Sync>) {
-        if self
-            .ngrok
-            .as_ref()
-            .is_some_and(|handle| *handle.route() == route && handle.ended_after().is_none())
+        if let Some(handle) = &self.ngrok
+            && *handle.route() == route
+            && handle.ended_after().is_none()
         {
+            if matches!(handle.state(), NgrokState::Connected { .. }) {
+                self.transport_error = None;
+            }
             return;
         }
-        let ended = self.ngrok.take().and_then(|it| it.ended_after());
+        let previous = self.ngrok.take();
+        let last_error = previous.as_ref().and_then(|handle| match handle.state() {
+            NgrokState::Failed(reason) => Some(reason),
+            _ => None,
+        });
+        let ended = previous.and_then(|it| it.ended_after());
         self.ngrok_failures = match ended {
             Some(ran) if ran < MAX_RETRY_DELAY => self.ngrok_failures.saturating_add(1),
             _ => 0,
@@ -639,7 +646,7 @@ impl RemoteAccessManager {
         match NgrokHandle::start(route, on_running, on_exit) {
             Ok(handle) => {
                 self.ngrok = Some(handle);
-                self.transport_error = None;
+                self.transport_error = last_error;
             }
             Err(error) => {
                 self.transport_error = Some(format!("cannot start embedded ngrok: {error}"));

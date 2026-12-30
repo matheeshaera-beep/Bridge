@@ -92,13 +92,18 @@ impl NgrokHandle {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Err(err) = outcome {
+                    eprintln!("DroidBridge: embedded ngrok failed: {err}");
                     guard.state = NgrokState::Failed(err);
                 }
                 guard.ended = Some(ran);
                 !guard.stopping
             };
             if unasked {
-                on_exit(ran);
+                // Run off the Tokio worker thread: on_exit triggers reconcile, which drops this
+                // NgrokHandle and shuts down its owned Tokio runtime.
+                let _ = std::thread::Builder::new()
+                    .name("droidbridge-ngrok-exit".to_owned())
+                    .spawn(move || on_exit(ran));
             }
         });
 
@@ -181,7 +186,9 @@ async fn run_ngrok(
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.state = NgrokState::Connected { origin };
     }
-    on_running();
+    let _ = std::thread::Builder::new()
+        .name("droidbridge-ngrok-ready".to_owned())
+        .spawn(move || on_running());
 
     tokio::select! {
         _ = shutdown.changed() => {
