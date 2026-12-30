@@ -768,9 +768,9 @@ impl RemoteAccessManager {
         } else {
             None
         };
-        let external_origin = if transport.is_tailscale() {
-            None
-        } else if transport == RemoteTransport::Ngrok && public_url.trim().is_empty() {
+        let external_origin = if transport.is_tailscale()
+            || (transport == RemoteTransport::Ngrok && public_url.trim().is_empty())
+        {
             None
         } else {
             Some(crate::normalize_public_origin(public_url).ok_or("INVALID_URL")?)

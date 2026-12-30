@@ -434,8 +434,15 @@ async fn run_ephemeral_session(
                             let client = local_client.clone();
                             let config = inner.config.clone();
                             let tx = out_tx.clone();
+                            let req = TunneledHttpRequest {
+                                id,
+                                method,
+                                path,
+                                headers,
+                                body_b64,
+                            };
                             tokio::spawn(async move {
-                                forward_local_request(client, config, tx, id, method, path, headers, body_b64).await;
+                                forward_local_request(client, config, tx, req).await;
                             });
                         }
                     }
@@ -460,16 +467,27 @@ fn clear_session_and_sleep(inner: &Inner) {
     inner.set_state(PushRelayState::Sleeping);
 }
 
-async fn forward_local_request(
-    client: reqwest::Client,
-    config: PushRelayConfig,
-    out_tx: mpsc::UnboundedSender<WsOutbound>,
+struct TunneledHttpRequest {
     id: String,
     method: String,
     path: String,
     headers: Vec<(String, String)>,
     body_b64: String,
+}
+
+async fn forward_local_request(
+    client: reqwest::Client,
+    config: PushRelayConfig,
+    out_tx: mpsc::UnboundedSender<WsOutbound>,
+    request: TunneledHttpRequest,
 ) {
+    let TunneledHttpRequest {
+        id,
+        method,
+        path,
+        headers,
+        body_b64,
+    } = request;
     let target = format!(
         "http://127.0.0.1:{}{}",
         config.local_port,
