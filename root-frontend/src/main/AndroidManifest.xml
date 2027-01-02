@@ -52,6 +52,14 @@
                 android:value="Short-lived wake-on-push remote MCP relay session" />
         </service>
 
+        <service
+            android:name=".DroidBridgeFirebaseMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".FcmWakeReceiver"
             android:exported="true"

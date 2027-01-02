@@ -34,6 +34,37 @@ check(rustWorkspaceVersion == productVersionName) {
 
 fun quoted(value: String): String = "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
+data class FcmClientConfig(
+    val appId: String = "",
+    val apiKey: String = "",
+    val senderId: String = "",
+    val projectId: String = "",
+)
+
+@Suppress("UNCHECKED_CAST")
+fun readFcmConfig(googleServicesFile: File, targetPackage: String): FcmClientConfig {
+    if (!googleServicesFile.isFile) return FcmClientConfig()
+    val root = groovy.json.JsonSlurper().parse(googleServicesFile) as? Map<String, Any?> ?: return FcmClientConfig()
+    val projectInfo = root["project_info"] as? Map<String, Any?> ?: return FcmClientConfig()
+    val senderId = projectInfo["project_number"]?.toString().orEmpty()
+    val projectId = projectInfo["project_id"]?.toString().orEmpty()
+    val clients = root["client"] as? List<Map<String, Any?>> ?: return FcmClientConfig()
+    val match = clients.firstOrNull { client ->
+        val clientInfo = client["client_info"] as? Map<String, Any?>
+        val androidInfo = clientInfo?.get("android_client_info") as? Map<String, Any?>
+        androidInfo?.get("package_name")?.toString() == targetPackage
+    } ?: return FcmClientConfig()
+    val clientInfo = match["client_info"] as? Map<String, Any?>
+    val appId = clientInfo?.get("mobilesdk_app_id")?.toString().orEmpty()
+    val apiKeys = match["api_key"] as? List<Map<String, Any?>>
+    val apiKey = apiKeys?.firstOrNull()?.get("current_key")?.toString().orEmpty()
+    return FcmClientConfig(appId = appId, apiKey = apiKey, senderId = senderId, projectId = projectId)
+}
+
+val googleServicesFile = file("google-services.json")
+val releaseFcm = readFcmConfig(googleServicesFile, "com.droidbridge.root")
+val debugFcm = readFcmConfig(googleServicesFile, "com.droidbridge.root.debug")
+
 android {
     namespace = "com.droidbridge.root"
     compileSdk = 37
@@ -58,10 +89,18 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
+            buildConfigField("String", "FCM_APP_ID", quoted(debugFcm.appId))
+            buildConfigField("String", "FCM_API_KEY", quoted(debugFcm.apiKey))
+            buildConfigField("String", "FCM_SENDER_ID", quoted(debugFcm.senderId))
+            buildConfigField("String", "FCM_PROJECT_ID", quoted(debugFcm.projectId))
         }
         release {
             isMinifyEnabled = false
             isShrinkResources = false
+            buildConfigField("String", "FCM_APP_ID", quoted(releaseFcm.appId))
+            buildConfigField("String", "FCM_API_KEY", quoted(releaseFcm.apiKey))
+            buildConfigField("String", "FCM_SENDER_ID", quoted(releaseFcm.senderId))
+            buildConfigField("String", "FCM_PROJECT_ID", quoted(releaseFcm.projectId))
         }
     }
 
@@ -93,6 +132,7 @@ kotlin {
 
 dependencies {
     implementation(project(":ui-common"))
+    implementation(libs.firebase.messaging)
 
     debugImplementation(libs.compose.ui.tooling)
 
@@ -109,7 +149,7 @@ val copyProductInfoAssets by tasks.registering(Copy::class) {
 tasks.named("preBuild").configure { dependsOn(copyProductInfoAssets) }
 
 val sdkPath = androidComponents.sdkComponents.sdkDirectory.get().asFile
-val ndkPath = androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath
+val ndkDir = androidComponents.sdkComponents.ndkDirectory
 
 val d8 = sdkPath.resolve("build-tools/36.0.0").resolve(
     if (System.getProperty("os.name").startsWith("Windows")) "d8.bat" else "d8",
@@ -236,8 +276,11 @@ fun registerMagiskModule(variant: String, debugModule: Boolean) {
                 "-p", "daemon", "-p", "supervisor", "-p", "app_native", "--bins",
             ) + features,
         )
-        environment("ANDROID_NDK_HOME", ndkPath)
-        environment("ANDROID_NDK_ROOT", ndkPath)
+        doFirst {
+            val ndkPath = ndkDir.get().asFile.absolutePath
+            environment("ANDROID_NDK_HOME", ndkPath)
+            environment("ANDROID_NDK_ROOT", ndkPath)
+        }
         environment("CARGO_TARGET_DIR", rustTargetPath)
     }
     val staging = layout.buildDirectory.dir("generated/magiskModule/$variant")

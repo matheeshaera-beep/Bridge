@@ -147,7 +147,7 @@ androidComponents {
     }
 }
 
-val ndkPath = androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath
+val ndkDir = androidComponents.sdkComponents.ndkDirectory
 val rustTarget = layout.buildDirectory.dir("generated/rust")
 val buildRustAndroid by tasks.registering(Exec::class) {
     workingDir(rootProject.file("rust"))
@@ -160,8 +160,11 @@ val buildRustAndroid by tasks.registering(Exec::class) {
         "-o", rustJniOutput.get().asFile.absolutePath,
         "build", "--locked", "--release", "-p", "app_native",
     )
-    environment("ANDROID_NDK_HOME", ndkPath)
-    environment("ANDROID_NDK_ROOT", ndkPath)
+    doFirst {
+        val ndkPath = ndkDir.get().asFile.absolutePath
+        environment("ANDROID_NDK_HOME", ndkPath)
+        environment("ANDROID_NDK_ROOT", ndkPath)
+    }
     environment("CARGO_TARGET_DIR", rustTarget.get().asFile.absolutePath)
 }
 
