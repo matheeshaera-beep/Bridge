@@ -9,7 +9,7 @@ on:
       tag:
         description: "Pre-release tag name"
         required: true
-        default: "v0.9.9-debug.1"
+        default: "v0.9.11-debug.1"
 
 permissions:
   contents: write
@@ -52,6 +52,14 @@ jobs:
             --target aarch64-linux-android --target x86_64-linux-android
           command -v cargo-ndk || cargo +1.98.0 install --locked cargo-ndk --version 4.1.2
           pwsh -NoProfile -File tools/check-toolchain.ps1
+      - name: Materialize optional google-services.json for Wake-on-Push FCM
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_B64 }}
+        run: |
+          if [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_B64" | base64 -d > root-frontend/google-services.json
+            echo "Materialized root-frontend/google-services.json for FCM Wake-on-Push"
+          fi
       - name: Build Root Magisk debug module and Standalone debug APKs
         run: |
           pwsh -NoProfile -File tools/build-libpcap.ps1

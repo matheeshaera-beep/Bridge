@@ -22,6 +22,7 @@ class RootApplication : Application() {
         super.onCreate()
         graph = AppGraph(this)
         graph.connection.start(graph.mainScreenNotice, graph.mainScreenWindows)
+        FcmBootstrap.initAndRegister(this)
     }
 }
 
