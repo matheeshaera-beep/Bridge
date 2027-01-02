@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "app_native"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -245,7 +245,7 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "contract"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "schemars",
  "serde",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "chrono",
  "contract",
@@ -372,7 +372,7 @@ checksum = "780955b8b195a21ab8e4ac6b60dd1dbdcec1dc6c51c0617964b08c81785e12c9"
 
 [[package]]
 name = "domain"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "contract",
 ]
@@ -1151,7 +1151,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "persistence"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "chrono",
  "contract",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1830,7 +1830,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "supervisor"
-version = "0.9.9"
+version = "0.9.11"
 dependencies = [
  "chrono",
  "contract",
