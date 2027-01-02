@@ -80,6 +80,16 @@ jobs:
             printf '%s' "$GOOGLE_SERVICES_JSON_B64" | base64 -d > root-frontend/google-services.json
             echo "Materialized root-frontend/google-services.json for FCM Wake-on-Push"
           fi
+      - name: Materialize pinned Android debug keystore
+        env:
+          ANDROID_DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "${ANDROID_DEBUG_KEYSTORE_B64:-}" ]; then
+            mkdir -p "$HOME/.android"
+            printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            chmod 600 "$HOME/.android/debug.keystore"
+            echo "Materialized pinned ~/.android/debug.keystore"
+          fi
       - name: Build Root Magisk debug module and Standalone debug APKs
         run: |
           if [ ! -f build/i0-cache/libpcap-1.10.6-android-arm64/libpcap.a ]; then
