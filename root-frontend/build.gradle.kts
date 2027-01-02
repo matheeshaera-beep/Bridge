@@ -149,7 +149,7 @@ val copyProductInfoAssets by tasks.registering(Copy::class) {
 tasks.named("preBuild").configure { dependsOn(copyProductInfoAssets) }
 
 val sdkPath = androidComponents.sdkComponents.sdkDirectory.get().asFile
-val ndkDir = androidComponents.sdkComponents.ndkDirectory
+val ndkPath = androidComponents.sdkComponents.ndkDirectory.get().asFile.absolutePath
 
 val d8 = sdkPath.resolve("build-tools/36.0.0").resolve(
     if (System.getProperty("os.name").startsWith("Windows")) "d8.bat" else "d8",
@@ -276,11 +276,8 @@ fun registerMagiskModule(variant: String, debugModule: Boolean) {
                 "-p", "daemon", "-p", "supervisor", "-p", "app_native", "--bins",
             ) + features,
         )
-        doFirst {
-            val ndkPath = ndkDir.get().asFile.absolutePath
-            environment("ANDROID_NDK_HOME", ndkPath)
-            environment("ANDROID_NDK_ROOT", ndkPath)
-        }
+        environment("ANDROID_NDK_HOME", ndkPath)
+        environment("ANDROID_NDK_ROOT", ndkPath)
         environment("CARGO_TARGET_DIR", rustTargetPath)
     }
     val staging = layout.buildDirectory.dir("generated/magiskModule/$variant")
